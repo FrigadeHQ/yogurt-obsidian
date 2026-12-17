@@ -13,8 +13,10 @@ test("Live Preview hides Yogurt marker lines while Source mode retains the origi
   const begin = `<!-- yogurt:begin ${"a".repeat(64)} -->`;
   const end = "<!-- yogurt:end -->";
   const adopt = "<!-- yogurt:begin -->";
+  const summaryBegin = "<!-- yogurt:summary:begin -->";
+  const summaryEnd = "<!-- yogurt:summary:end -->";
   const state = EditorState.create({
-    doc: [begin, "Summary", "<!-- my comment -->", `Inline ${end}`, "~~~markdown", begin, "~~~", end, adopt].join("\n"),
+    doc: [begin, summaryBegin, "Summary", summaryEnd, "<!-- my comment -->", `Inline ${end}`, "~~~markdown", begin, "~~~", end, adopt].join("\n"),
     extensions: [livePreview, hidden],
   });
   const decorated: string[] = [];
@@ -22,14 +24,14 @@ test("Live Preview hides Yogurt marker lines while Source mode retains the origi
     assert.equal(from, to);
     decorated.push(state.doc.lineAt(from).text);
   });
-  assert.deepEqual(decorated, [begin, end, adopt]);
+  assert.deepEqual(decorated, [begin, summaryBegin, summaryEnd, end, adopt]);
 
   const source = state.update({ effects: toggle.of(false) }).state;
   assert.equal(source.field(hidden).size, 0);
   assert.equal(source.doc.toString(), state.doc.toString());
   const preview = source.update({ effects: toggle.of(true) }).state;
-  assert.equal(preview.field(hidden).size, 3);
+  assert.equal(preview.field(hidden).size, 5);
 
   const changed = preview.update({ changes: { from: 0, to: begin.length, insert: "My own text" } }).state;
-  assert.equal(changed.field(hidden).size, 2);
+  assert.equal(changed.field(hidden).size, 4);
 });

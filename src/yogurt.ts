@@ -2,6 +2,7 @@
 // one JSON-RPC message a line. Nothing goes over the network.
 import { spawn } from "node:child_process";
 import { clearTimeout as clearNodeTimeout, setTimeout as setNodeTimeout } from "node:timers";
+import { summaryMarkdown } from "./notes.ts";
 import { findHelper } from "./find.ts";
 
 export class YogurtError extends Error {}
@@ -16,9 +17,21 @@ export const problems = {
   broken: "Yogurt didn't answer. Make sure it's open and up to date, then try again.",
 };
 
-/** Only tools that read: this plugin never changes anything in Yogurt. */
-type Read = "list_meetings" | "get_meeting" | "export_meeting";
-export type Yogurt = { call(name: Read, args?: Record<string, unknown>): Promise<string>; close(): void };
+type MeetingTool = "list_meetings" | "get_meeting" | "export_meeting" | "get_transcript" | "set_summary";
+export type Yogurt = {
+  call(name: MeetingTool, args?: Record<string, unknown>): Promise<string>;
+  verifySummaryWrite(): Promise<void>;
+  close(): void;
+};
+
+export async function getSummary(yogurt: Pick<Yogurt, "call">, id: string): Promise<string> {
+  const result: unknown = JSON.parse(await yogurt.call("get_meeting", { id }));
+  if (!result || typeof result !== "object" || !("summary" in result) ||
+      (result.summary !== null && typeof result.summary !== "string")) {
+    throw new YogurtError("Yogurt returned an invalid summary. Update Yogurt and try again.");
+  }
+  return summaryMarkdown(result.summary ?? "");
+}
 
 /** The installed Yogurt, ready to answer. */
 export function openYogurt(): Promise<Yogurt> {
@@ -98,8 +111,20 @@ export async function connect(command: string, args: string[] = [], env: NodeJS.
     close();
     throw e;
   }
+  let summaryWriteVerified = false;
   return {
     close,
+    async verifySummaryWrite() {
+      if (summaryWriteVerified) return;
+      const result = await ask("tools/list", {}, 10_000);
+      if (!result || typeof result !== "object" || !("tools" in result) || !Array.isArray(result.tools) ||
+          !result.tools.some((tool: unknown) =>
+            tool && typeof tool === "object" && "name" in tool && tool.name === "set_summary",
+          )) {
+        throw new YogurtError("Summary writing is unavailable. Update Yogurt and enable “Let AI apps make changes” in its settings.");
+      }
+      summaryWriteVerified = true;
+    },
     async call(name, args = {}) {
       const result = await ask("tools/call", { name, arguments: args }, 30_000);
       if (!result || typeof result !== "object" || !("content" in result) || !Array.isArray(result.content)) {
@@ -113,6 +138,9 @@ export async function connect(command: string, args: string[] = [], env: NodeJS.
       if (!("isError" in result) || result.isError !== true) return text;
       if (/connecting AI apps turned off/i.test(text)) throw new YogurtError(problems.access);
       if (/isn't running|is closed/i.test(text)) throw new YogurtError(problems.closed);
+      if (name === "set_summary") {
+        throw new YogurtError("Yogurt did not save the summary. Check “Let AI apps make changes” in Yogurt and retry.");
+      }
       throw new YogurtError(`Yogurt couldn't do that: ${text}`);
     },
   };

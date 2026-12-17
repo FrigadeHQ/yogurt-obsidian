@@ -28,9 +28,10 @@ writeFileSync(
   ]),
 );
 const helper = join(dir, "yogurt-mcp");
+const toolLog = join(dir, "mcp-tools.log");
 writeFileSync(
   helper,
-  `#!/bin/sh\nFAKE_MEETINGS='${meetings}' exec '${process.execPath}' '${fileURLToPath(new URL("fake-yogurt.mjs", import.meta.url))}'\n`,
+  `#!/bin/sh\nFAKE_MEETINGS='${meetings}' FAKE_LOG='${toolLog}' exec '${process.execPath}' '${fileURLToPath(new URL("fake-yogurt.mjs", import.meta.url))}'\n`,
 );
 chmodSync(helper, 0o755);
 process.env.YOGURT_MCP_HELPER = helper;
@@ -38,7 +39,13 @@ process.env.YOGURT_MCP_HELPER = helper;
 const notices: string[] = [];
 const files = new Map<string, string>();
 const unindexed = new Set<string>();
-const file = (path: string) => (files.has(path) ? { path } : null);
+class File {
+  path: string;
+  extension = "md";
+  constructor(path: string) { this.path = path; }
+}
+let onModify: ((file: File) => void) | undefined;
+const file = (path: string) => (files.has(path) ? new File(path) : null);
 let picker: { getItems(): Array<{ id: string }>; onChooseItem(m: unknown): void } | undefined;
 const chain = new Proxy({}, { get: () => () => chain });
 const obsidian = {
@@ -53,12 +60,16 @@ const obsidian = {
     }
     addSettingTab() {}
     registerEditorExtension() {}
+    registerEvent() {}
+    addStatusBarItem() { return { addEventListener() {}, toggle() {}, setText() {} }; }
     async loadData() {
       return null;
     }
     async saveData() {}
   },
   PluginSettingTab: class {},
+  Modal: class {},
+  TFile: File,
   Setting: class {
     constructor() {
       return chain;
@@ -88,6 +99,7 @@ const app = {
     },
   },
   vault: {
+    on: (_name: string, callback: (file: File) => void) => { onModify = callback; return {}; },
     getMarkdownFiles: () => [...files.keys()].map((path) => ({ path })),
     getFileByPath: file,
     getFolderByPath: () => null,
@@ -116,9 +128,9 @@ const plugin = new Plugin(app);
 await plugin.onload();
 const command = (id: string) => plugin.commands.find((c: { id: string }) => c.id === id);
 
-test("it offers the two commands and starts with the agreed settings", () => {
-  assert.deepEqual(plugin.commands.map((c: { id: string }) => c.id), ["import", "insert"]);
-  assert.deepEqual(plugin.settings, { folder: "Yogurt", includeTranscript: false, syncOnStartup: false, insert: "summary" });
+test("it offers the commands and starts with the agreed settings", () => {
+  assert.deepEqual(plugin.commands.map((c: { id: string }) => c.id), ["import", "insert", "sync-summaries", "review-summary-conflicts", "summary-sync-status"]);
+  assert.deepEqual(plugin.settings, { folder: "Yogurt", includeTranscript: false, syncOnStartup: false, insert: "summary", twoWaySummary: false, summaryPollMinutes: 5 });
   assert.equal(files.size, 0, "nothing is imported on start unless asked");
 });
 
@@ -151,6 +163,72 @@ test("Insert a Yogurt meeting: the summary, or a link once imported if that's th
   plugin.settings.insert = "link";
   await pick();
   assert.deepEqual(inserted, ["Plant herbs by the path.\n", "[[Yogurt/Garden planning 2026-11-03]]"]);
+});
+
+test("the built plugin debounces repeated saves and uses the configured polling interval", async () => {
+  const timers = new Map<number, () => void>();
+  const observedIntervals = new Map<number, { callback: () => void; delay: number }>();
+  let next = 0;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      setTimeout: (callback: () => void, delay: number) => {
+        if (delay !== 900) return globalThis.setTimeout(callback, delay);
+        const id = ++next;
+        timers.set(id, callback);
+        return id;
+      },
+      clearTimeout: (id: number | ReturnType<typeof setTimeout>) => {
+        if (typeof id === "number") timers.delete(id);
+        else globalThis.clearTimeout(id);
+      },
+      setInterval: (callback: () => void, delay: number) => {
+        const id = ++next;
+        observedIntervals.set(id, { callback, delay });
+        return id;
+      },
+      clearInterval: (id: number) => observedIntervals.delete(id),
+    },
+  });
+  const flushJobs = async () => { await plugin.jobs; };
+  const path = "Yogurt/Garden planning 2026-11-03.md";
+  try {
+    plugin.settings.twoWaySummary = true;
+    plugin.settings.summaryPollMinutes = 12;
+    plugin.configureSummaryPolling();
+    assert.deepEqual([...observedIntervals.values()].map(({ delay }) => delay), [720_000]);
+    plugin.settings.summaryPollMinutes = 3;
+    plugin.configureSummaryPolling();
+    assert.deepEqual([...observedIntervals.values()].map(({ delay }) => delay), [180_000]);
+
+    files.clear();
+    await plugin.import();
+    const first = files.get(path)!;
+    assert.match(first, /<!-- yogurt:summary:begin -->\nPlant herbs by the path\./);
+
+    files.set(path, first.replace("Plant herbs by the path.", "First save."));
+    onModify!(new File(path));
+    files.set(path, first.replace("Plant herbs by the path.", "Final save."));
+    onModify!(new File(path));
+    assert.equal(timers.size, 1);
+    assert.doesNotMatch(readFileSync(toolLog, "utf8"), /set_summary/);
+    const [[id, fire]] = [...timers];
+    timers.delete(id);
+    fire();
+    await flushJobs();
+    assert.equal(readFileSync(toolLog, "utf8").match(/set_summary/g)?.length, 1);
+    assert.match(readFileSync(meetings, "utf8"), /Final save\./);
+
+    const data = readFileSync(meetings, "utf8").replace("Final save.", "Polled from Yogurt.");
+    writeFileSync(meetings, data);
+    [...observedIntervals.values()][0].callback();
+    await flushJobs();
+    assert.match(files.get(path)!, /<!-- yogurt:summary:begin -->\nPolled from Yogurt\./);
+  } finally {
+    plugin.settings.twoWaySummary = false;
+    plugin.configureSummaryPolling();
+    Reflect.deleteProperty(globalThis, "window");
+  }
 });
 
 test("without Yogurt it says to install it", async () => {

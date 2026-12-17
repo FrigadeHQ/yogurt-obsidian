@@ -5,23 +5,56 @@ import {
   FuzzySuggestModal,
   type MarkdownFileInfo,
   type MarkdownView,
+  Modal,
   Notice,
   normalizePath,
   Plugin,
   PluginSettingTab,
   Setting,
+  TFile,
 } from "obsidian";
 import type { Meeting } from "./src/notes.ts";
 import { hideYogurtMarkers } from "./src/preview-markers.ts";
+import { loadSummaryState, SummarySync, type SummaryConflict, type SummaryResolution } from "./src/summary-sync.ts";
 import { importMeetings, type Vault } from "./src/sync.ts";
 import { openYogurt, YogurtError, type Yogurt } from "./src/yogurt.ts";
 
-type Settings = { folder: string; includeTranscript: boolean; syncOnStartup: boolean; insert: "summary" | "link" };
-const DEFAULTS: Settings = { folder: "Yogurt", includeTranscript: false, syncOnStartup: false, insert: "summary" };
+type Settings = {
+  folder: string;
+  includeTranscript: boolean;
+  syncOnStartup: boolean;
+  insert: "summary" | "link";
+  twoWaySummary: boolean;
+  summaryPollMinutes: number;
+};
+const DEFAULTS: Settings = {
+  folder: "Yogurt", includeTranscript: false, syncOnStartup: false, insert: "summary",
+  twoWaySummary: false, summaryPollMinutes: 5,
+};
+const SAVE_DEBOUNCE_MS = 900;
+
+function pollMinutes(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 1440
+    ? value : DEFAULTS.summaryPollMinutes;
+}
 
 export default class YogurtPlugin extends Plugin {
   settings: Settings = { ...DEFAULTS };
   private importing = false;
+  private sync = new SummarySync(loadSummaryState(undefined));
+  private jobs: Promise<void> = Promise.resolve();
+  private saving: Promise<void> = Promise.resolve();
+  private ready = false;
+  private stopped = false;
+  private pollTimer?: number;
+  private editTimer?: number;
+  private pendingPaths = new Set<string>();
+  private connectionRetries = new Set<string>();
+  private syncStatus?: HTMLElement;
+  private connectionError?: string;
+  private syncing = false;
+
+  private syncEnabled = () => this.ready && !this.stopped && this.settings.twoWaySummary;
 
   async onload() {
     const saved: unknown = await this.loadData();
@@ -31,22 +64,177 @@ export default class YogurtPlugin extends Plugin {
         includeTranscript: "includeTranscript" in saved && saved.includeTranscript === true,
         syncOnStartup: "syncOnStartup" in saved && saved.syncOnStartup === true,
         insert: "insert" in saved && saved.insert === "link" ? "link" : DEFAULTS.insert,
+        twoWaySummary: "twoWaySummary" in saved && saved.twoWaySummary === true,
+        summaryPollMinutes: pollMinutes("summaryPollMinutes" in saved ? saved.summaryPollMinutes : undefined),
       };
     }
+    this.sync = new SummarySync(loadSummaryState(
+      saved && typeof saved === "object" && "summarySync" in saved ? saved.summarySync : undefined,
+    ));
     this.addCommand({ id: "import", name: "Import meetings", callback: () => this.import() });
     this.addCommand({
       id: "insert",
       name: "Insert a meeting",
       editorCallback: (editor, view) => this.pickMeeting(editor, view),
     });
+    this.addCommand({
+      id: "sync-summaries", name: "Sync summaries now",
+      callback: () => void this.syncSummaries(true),
+    });
+    this.addCommand({ id: "review-summary-conflicts", name: "Review sync conflicts", callback: () => this.reviewConflicts() });
+    this.addCommand({ id: "summary-sync-status", name: "Show summary sync status", callback: () => this.showSyncStatus() });
     this.addSettingTab(new YogurtSettings(this.app, this));
     this.registerEditorExtension(hideYogurtMarkers(editorLivePreviewField));
-    // after the vault's notes and their properties are loaded, so notes already imported are found
-    if (this.settings.syncOnStartup) this.app.workspace.onLayoutReady(() => this.import());
+    this.syncStatus = this.addStatusBarItem();
+    this.syncStatus.addEventListener("click", () => this.showSyncStatus());
+    this.renderStatus();
+    this.registerEvent(this.app.vault.on("modify", (file) => {
+      if (file instanceof TFile && file.extension === "md" && this.syncEnabled()) this.queueEdit(file.path);
+    }));
+    this.app.workspace.onLayoutReady(() => {
+      this.ready = true;
+      if (this.settings.syncOnStartup) void this.import();
+      this.configureSummaryPolling();
+      if (this.syncEnabled() && !this.settings.syncOnStartup) void this.syncSummaries();
+    });
   }
 
-  async saveSettings() {
-    await this.saveData(this.settings);
+  saveSettings() {
+    const save = this.saving.then(() => this.saveData({ ...this.settings, summarySync: this.sync.state() }));
+    this.saving = save.catch(() => undefined);
+    return save;
+  }
+
+  onunload() {
+    this.stopped = true;
+    this.configureSummaryPolling();
+  }
+
+  configureSummaryPolling() {
+    if (this.pollTimer !== undefined) window.clearInterval(this.pollTimer);
+    this.pollTimer = undefined;
+    if (this.syncEnabled()) {
+      this.pollTimer = window.setInterval(() => {
+        if (!this.syncing && !this.importing) void this.syncSummaries();
+      }, this.settings.summaryPollMinutes * 60_000);
+    } else {
+      this.pendingPaths.clear();
+      this.connectionRetries.clear();
+      if (this.editTimer !== undefined) window.clearTimeout(this.editTimer);
+      this.editTimer = undefined;
+      this.connectionError = undefined;
+    }
+    this.renderStatus();
+  }
+
+  private enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const result = this.jobs.then(job);
+    this.jobs = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  private queueEdit(path: string) {
+    this.pendingPaths.add(path);
+    if (this.editTimer !== undefined) window.clearTimeout(this.editTimer);
+    this.editTimer = window.setTimeout(() => {
+      this.editTimer = undefined;
+      const paths = this.pendingPaths;
+      this.pendingPaths = new Set();
+      void this.syncSummaries(false, paths);
+    }, SAVE_DEBOUNCE_MS);
+    this.renderStatus();
+  }
+
+  private async syncSummaries(manual = false, paths?: ReadonlySet<string>) {
+    if (!this.syncEnabled()) {
+      if (manual) new Notice("Enable two-way summary sync in the plugin settings first.");
+      return;
+    }
+    await this.enqueue(async () => {
+      if (!this.syncEnabled()) return;
+      this.syncing = true;
+      this.renderStatus();
+      try {
+        await withYogurt((yogurt) => this.sync.run(yogurt, this.vault(), {
+          paths,
+          active: this.syncEnabled,
+          canPush: (path) => !this.pendingPaths.has(path),
+        }));
+        this.connectionError = undefined;
+        if (!paths) this.connectionRetries.clear();
+        else for (const path of paths) this.connectionRetries.delete(path);
+        await this.saveSettings();
+        if (manual) this.showSyncStatus();
+      } catch (error) {
+        this.connectionError = error instanceof YogurtError ? error.message : "Summary sync failed. Try again.";
+        if (paths) for (const path of paths) this.connectionRetries.add(path);
+        if (manual) tell(error);
+      } finally {
+        this.syncing = false;
+        this.renderStatus();
+      }
+    });
+  }
+
+  private renderStatus() {
+    if (!this.syncStatus) return;
+    this.syncStatus.toggle(this.settings.twoWaySummary);
+    const count = this.sync.conflicts.size;
+    this.syncStatus.setText(this.syncing ? "Yogurt: syncing" :
+      this.connectionError || this.sync.errors.size ? "Yogurt: sync needs attention" :
+      count ? `Yogurt: ${count} conflicts` :
+      this.pendingPaths.size ? "Yogurt: edits pending" : "Yogurt sync");
+  }
+
+  private showSyncStatus() {
+    const last = this.sync.state().lastSuccess;
+    const modal = new Modal(this.app);
+    modal.setTitle("Summary sync status");
+    modal.contentEl.createEl("p", { text: last ? `Last successful poll: ${new Date(last).toLocaleString()}` : "No successful poll yet." });
+    modal.contentEl.createEl("p", {
+      text: `${new Set([...this.pendingPaths, ...this.connectionRetries]).size} edits pending, ${this.sync.conflicts.size} conflicts, ${this.sync.errors.size} failed, ${this.sync.unlinked.size} notes need linking.`,
+    });
+    if (this.connectionError) modal.contentEl.createEl("p", { text: this.connectionError });
+    if (this.sync.errors.size || this.sync.unlinked.size) {
+      const notes = new Map(this.vault().notes().map((note) => [note.id, note.path]));
+      const issueList = modal.contentEl.createEl("ul");
+      for (const [id, message] of this.sync.errors) {
+        issueList.createEl("li", { text: `${notes.get(id) ?? id}: ${message}` });
+      }
+      for (const id of this.sync.unlinked) {
+        issueList.createEl("li", { text: `${notes.get(id) ?? id}: Mark the summary in Source mode to link it.` });
+      }
+    }
+    new Setting(modal.contentEl)
+      .addButton((button) => button.setButtonText("Retry sync").onClick(() => {
+        modal.close();
+        void this.syncSummaries(true);
+      }))
+      .addButton((button) => button.setButtonText("Review conflicts").onClick(() => {
+        modal.close();
+        this.reviewConflicts();
+      }));
+    modal.open();
+  }
+
+  private reviewConflicts() {
+    const conflicts = [...this.sync.conflicts.values()];
+    if (!conflicts.length) {
+      new Notice("There are no summary conflicts to review.");
+      return;
+    }
+    new ConflictPicker(this.app, conflicts, (conflict) => {
+      new ReviewSummaryModal(this.app, conflict, async (choice) => {
+        await this.enqueue(async () => {
+          try {
+            await withYogurt((yogurt) => this.sync.resolve(yogurt, this.vault(), conflict, choice, this.syncEnabled));
+            await this.saveSettings();
+          } finally {
+            this.renderStatus();
+          }
+        });
+      }).open();
+    }).open();
   }
 
   /** the vault as import sees it: notes with their yogurt-id, read from Obsidian's own index of properties */
@@ -81,12 +269,13 @@ export default class YogurtPlugin extends Plugin {
     this.importing = true;
     const working = new Notice("Bringing in your meetings from Yogurt…", 0);
     try {
-      const { created, updated, preserved, incomplete } = await withYogurt((yogurt) =>
+      const { created, updated, preserved, incomplete } = await this.enqueue(() => withYogurt((yogurt) =>
         importMeetings(yogurt, this.vault(), {
           folder: normalizePath(this.settings.folder.trim() || DEFAULTS.folder),
           includeTranscript: this.settings.includeTranscript,
+          twoWaySummary: this.settings.twoWaySummary,
         }),
-      );
+      ));
       const status = created || updated || preserved || incomplete
         ? `Yogurt meetings: ${created} new, ${updated} updated.`
         : "Your Yogurt meetings are up to date.";
@@ -100,6 +289,7 @@ export default class YogurtPlugin extends Plugin {
       working.hide();
       this.importing = false;
     }
+    if (this.syncEnabled()) await this.syncSummaries();
   }
 
   private async pickMeeting(editor: Editor, view: MarkdownView | MarkdownFileInfo) {
@@ -174,6 +364,68 @@ class MeetingPicker extends FuzzySuggestModal<Meeting> {
   }
 }
 
+class ConflictPicker extends FuzzySuggestModal<SummaryConflict> {
+  private conflicts: SummaryConflict[];
+  private select: (conflict: SummaryConflict) => void;
+
+  constructor(app: App, conflicts: SummaryConflict[], select: (conflict: SummaryConflict) => void) {
+    super(app);
+    this.conflicts = conflicts;
+    this.select = select;
+    this.setPlaceholder("Find a conflicted meeting note");
+  }
+
+  getItems() { return this.conflicts; }
+  getItemText(conflict: SummaryConflict) { return conflict.path; }
+  onChooseItem(conflict: SummaryConflict) { this.select(conflict); }
+}
+
+class ReviewSummaryModal extends Modal {
+  private conflict: SummaryConflict;
+  private resolve: (choice: SummaryResolution) => Promise<void>;
+
+  constructor(app: App, conflict: SummaryConflict, resolve: (choice: SummaryResolution) => Promise<void>) {
+    super(app);
+    this.conflict = conflict;
+    this.resolve = resolve;
+  }
+
+  onOpen() {
+    this.setTitle("Review summary conflict");
+    this.contentEl.createEl("p", { text: this.conflict.path });
+    const comparison = this.contentEl.createDiv({ cls: "yogurt-summary-comparison" });
+    for (const [label, text] of [["Obsidian", this.conflict.local], ["Yogurt", this.conflict.remote]]) {
+      const column = comparison.createDiv();
+      column.createEl("h3", { text: label });
+      column.createEl("pre", { text, cls: "yogurt-summary-version" });
+    }
+    let markdown = this.conflict.local;
+    new Setting(this.contentEl).setName("Merged summary")
+      .addTextArea((area) => area.setValue(markdown).onChange((value) => { markdown = value; }));
+    const actions = new Setting(this.contentEl);
+    let busy = false;
+    const choose = async (choice: SummaryResolution) => {
+      if (busy) return;
+      busy = true;
+      try {
+        await this.resolve(choice);
+        this.close();
+        new Notice("Summary conflict resolved.");
+      } catch (error) {
+        tell(error);
+      } finally {
+        busy = false;
+      }
+    };
+    actions
+      .addButton((button) => button.setButtonText("Keep Obsidian").onClick(() => void choose({ side: "obsidian" })))
+      .addButton((button) => button.setButtonText("Keep Yogurt").onClick(() => void choose({ side: "yogurt" })))
+      .addButton((button) => button.setButtonText("Save merged summary").onClick(() => void choose({ side: "merge", markdown })));
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
 class YogurtSettings extends PluginSettingTab {
   private plugin: YogurtPlugin;
   constructor(app: App, plugin: YogurtPlugin) {
@@ -212,6 +464,30 @@ class YogurtSettings extends PluginSettingTab {
           setting.addToggle((t) => t.setValue(s.syncOnStartup).onChange((v) => {
             s.syncOnStartup = v;
             void save();
+          }));
+        },
+      },
+      {
+        name: "Two-way summary sync",
+        desc: "Sync the marked summary when you save a note. This requires “Let AI apps make changes” in Yogurt.",
+        render: (setting: Setting) => {
+          setting.addToggle((toggle) => toggle.setValue(s.twoWaySummary).onChange(async (value) => {
+            s.twoWaySummary = value;
+            this.plugin.configureSummaryPolling();
+            await save();
+          }));
+        },
+      },
+      {
+        name: "Yogurt polling interval",
+        desc: "Minutes between checks for updated summaries, from 1 to 1440. The default is 5.",
+        render: (setting: Setting) => {
+          setting.addText((field) => field.setValue(String(s.summaryPollMinutes)).onChange(async (value) => {
+            const minutes = Number(value.trim());
+            if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) return;
+            s.summaryPollMinutes = minutes;
+            this.plugin.configureSummaryPolling();
+            await save();
           }));
         },
       },

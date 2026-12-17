@@ -37,13 +37,25 @@ An import may report an incomplete history if a full page of meetings shares one
 - **Import when Obsidian opens:** bring in new and changed meetings each time you open Obsidian. Off to start.
 - **Insert a meeting as:** its summary, or a link to its note (once the meeting is imported).
 
+## Two-way summary sync
+
+Enable **Two-way summary sync** in the plugin settings and **Let AI apps make changes** in Yogurt. Write-back is off by default. Obsidian waits briefly after each save before sending a changed summary. The plugin checks Yogurt every five minutes by default. Change the interval in settings or run **Sync summaries now** at any time.
+
+Only the section between `<!-- yogurt:summary:begin -->` and `<!-- yogurt:summary:end -->` syncs in both directions. The markers are visible in Source mode. Keep personal notes and any text intended only for the vault outside that section.
+
+New imports made with two-way sync enabled have a dedicated summary section. The first sync can link an older marked import if its original text still matches the Yogurt export. For other existing notes, put the two summary markers on their own lines around the portion you want to sync. If the versions differ on first link, resolve the conflict before either side changes.
+
+Use **Review sync conflicts** to compare the two summaries when both changed. Choose **Keep Obsidian**, **Keep Yogurt**, or edit and save a merged summary. **Show summary sync status** lists failures and unlinked notes and offers a retry. The last agreed summary digest is stored with the plugin settings, so saved edits can be retried after a restart.
+
+The plugin rechecks Yogurt before writing. Its current summary setter cannot make the write conditional on a specific revision, so simultaneous changes can still occur between that check and the write.
+
 ## Already saving a copy of each meeting to your vault?
 
 Yogurt's own "Save a copy of each meeting to a folder" writes the same kind of notes. Use one or the other for the same vault: both would update the same notes.
 
 ## Privacy
 
-The plugin talks only to Yogurt on this computer, through the helper program that comes with Yogurt. It never uses the network, sends nothing anywhere, and only reads from Yogurt: it can't change or delete your meetings. Desktop only (Mac, Windows and Linux).
+The plugin talks only to Yogurt on this computer through its bundled helper. Imports are read-only by default. Two-way summary sync writes only the selected meeting summary and does not send notes over the network. Desktop only (Mac, Windows and Linux).
 
 ## Build
 

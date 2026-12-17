@@ -1,6 +1,6 @@
 // Import: one note per Yogurt meeting, found again by its yogurt-id wherever the person moved or renamed it.
-import { freePath, noteBody, noteContent, noteName, ownProperties, yogurtIdOf, type Meeting } from "./notes.ts";
-import { YogurtError, type Yogurt } from "./yogurt.ts";
+import { freePath, noteBody, noteContent, noteName, ownProperties, summaryBlock, containsSummaryMarker, yogurtIdOf, type Meeting } from "./notes.ts";
+import { getSummary, YogurtError, type Yogurt } from "./yogurt.ts";
 
 /**
  * What import needs from the vault: every note with the yogurt-id in its properties, and reading and writing files.
@@ -43,7 +43,7 @@ async function allMeetings(yogurt: Pick<Yogurt, "call">) {
 export async function importMeetings(
   yogurt: Pick<Yogurt, "call">,
   vault: Vault,
-  settings: { folder: string; includeTranscript: boolean },
+  settings: { folder: string; includeTranscript: boolean; twoWaySummary?: boolean },
 ): Promise<{ created: number; updated: number; preserved: number; incomplete: number }> {
   const { meetings, incomplete } = await allMeetings(yogurt);
   const notes = vault.notes();
@@ -63,22 +63,36 @@ export async function importMeetings(
       preserved++;
       continue;
     }
-    const markdown = await yogurt.call("export_meeting", { id: meeting.id });
-    const body = noteBody(markdown, settings.includeTranscript);
     const own = ownProperties(meeting);
     if (path === undefined) {
+      let body: string;
+      if (settings.twoWaySummary) {
+        const summary = await getSummary(yogurt, meeting.id);
+        if (containsSummaryMarker(summary)) throw new YogurtError("A Yogurt summary contains reserved sync markers.");
+        body = summaryBlock(summary);
+        if (settings.includeTranscript) {
+          const transcript = await yogurt.call("get_transcript", { id: meeting.id });
+          if (transcript.trim()) body += "\n## Transcript\n\n" + transcript;
+        }
+      } else {
+        const markdown = await yogurt.call("export_meeting", { id: meeting.id });
+        body = noteBody(markdown, settings.includeTranscript);
+      }
       const fresh = freePath(settings.folder, noteName(meeting.title, meeting.start), taken);
       await vault.create(fresh, noteContent(undefined, own, body).text);
       taken.add(fresh.toLowerCase());
       created++;
       continue;
     }
-    const legacy = noteBody(markdown, !settings.includeTranscript);
     const before = await vault.read(path);
-    let result = noteContent(before, own, body, legacy);
+    const preserveBody = settings.twoWaySummary || containsSummaryMarker(before);
+    const markdown = preserveBody ? "" : await yogurt.call("export_meeting", { id: meeting.id });
+    const body = noteBody(markdown, settings.includeTranscript);
+    const legacy = noteBody(markdown, !settings.includeTranscript);
+    let result = noteContent(before, own, body, legacy, preserveBody);
     if (result.text !== before) {
       await vault.process(path, (current) => {
-        if (current !== before) result = noteContent(current, own, body, legacy);
+        if (current !== before) result = noteContent(current, own, body, legacy, preserveBody);
         if (result.text !== current) updated++;
         return result.text;
       });

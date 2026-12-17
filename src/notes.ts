@@ -164,16 +164,97 @@ const begin = "<!-- yogurt:begin";
 const end = "<!-- yogurt:end -->";
 const beginLine = /^<!-- yogurt:begin(?: ([a-f0-9]{64}))? -->\r?$/;
 const endLine = /^<!-- yogurt:end -->\r?$/;
+const summaryBegin = "<!-- yogurt:summary:begin -->";
+const summaryEnd = "<!-- yogurt:summary:end -->";
+const summaryBeginLine = /^<!-- yogurt:summary:begin -->\r?$/;
+const summaryEndLine = /^<!-- yogurt:summary:end -->\r?$/;
 
 export function isYogurtMarker(line: string): boolean {
-  return beginLine.test(line) || endLine.test(line);
+  return beginLine.test(line) || endLine.test(line) || summaryBeginLine.test(line) || summaryEndLine.test(line);
 }
 const canonical = (text: string) => text.replace(/\r\n/g, "\n");
-const digest = (text: string) => createHash("sha256").update(canonical(text)).digest("hex");
+export const digest = (text: string) => createHash("sha256").update(canonical(text)).digest("hex");
 const blockText = (text: string) => (text && !text.endsWith("\n") ? text + "\n" : text);
 function block(body: string, eol: string) {
   const text = blockText(body).replace(/^<!-- (yogurt:(?:begin|end)\b)/gm, "&lt;!-- $1");
   return `${begin} ${digest(text)} -->\n${text}${end}`.replaceAll("\n", eol);
+}
+
+export function summaryMarkdown(text: string): string {
+  return canonical(text).trim();
+}
+
+function markedRegion(text: string, startPattern: RegExp, endPattern: RegExp) {
+  const starts = [...text.matchAll(new RegExp(startPattern.source, "gm"))];
+  const ends = [...text.matchAll(new RegExp(endPattern.source, "gm"))];
+  if (starts.length !== 1 || ends.length !== 1) return;
+  const from = starts[0].index + starts[0][0].length + 1;
+  const to = ends[0].index;
+  if (from > to) return;
+  return { from, to, start: starts[0], eol: starts[0][0].endsWith("\r") ? "\r\n" : "\n" };
+}
+
+function isFenced(text: string, offset: number): boolean {
+  let open = "";
+  for (const match of text.slice(0, offset).matchAll(/^ {0,3}(`{3,}|~{3,})(.*)$/gm)) {
+    const fence = match[1];
+    if (!open) open = fence;
+    else if (fence[0] === open[0] && fence.length >= open.length && !match[2].trim()) open = "";
+  }
+  return open.length > 0;
+}
+
+function summaryRegion(text: string) {
+  const front = frontMatter(text);
+  if (!front) return;
+  const region = markedRegion(front.body, summaryBeginLine, summaryEndLine);
+  if (!region || isFenced(front.body, region.start.index) || isFenced(front.body, region.to)) return;
+  const offset = text.length - front.body.length;
+  return { from: offset + region.from, to: offset + region.to, eol: region.eol };
+}
+
+export function readSummary(text: string): string | undefined {
+  const region = summaryRegion(text);
+  if (region) return summaryMarkdown(text.slice(region.from, region.to));
+}
+
+export function containsSummaryMarker(text: string): boolean {
+  return /^<!-- yogurt:summary:(?:begin|end) -->\r?$/m.test(text);
+}
+
+export function summaryBlock(summary: string): string {
+  return summaryBegin + "\n" + blockText(summaryMarkdown(summary)) + summaryEnd + "\n";
+}
+
+export function replaceSummary(text: string, summary: string): string | undefined {
+  const region = summaryRegion(text);
+  if (!region || containsSummaryMarker(summary)) return;
+  const content = blockText(summaryMarkdown(summary)).replaceAll("\n", region.eol);
+  return text.slice(0, region.from) + content + text.slice(region.to);
+}
+
+/** Adopt a legacy import only when its intact managed body still matches the live export. */
+export function adoptSummary(text: string, summary: string, exported: string): string | undefined {
+  if (containsSummaryMarker(text) || containsSummaryMarker(summary)) return;
+  const front = frontMatter(text);
+  if (!front) return;
+  const region = markedRegion(front.body, beginLine, endLine);
+  if (!region?.start[1]) return;
+  const current = canonical(front.body.slice(region.from, region.to));
+  if (digest(current) !== region.start[1] ||
+      ![noteBody(exported, false), noteBody(exported, true)].some((body) => blockText(body) === current)) return;
+  const clean = summaryMarkdown(summary);
+  const position = clean ? current.indexOf(clean) : 0;
+  if (position < 0 || (clean && (
+    current.indexOf(clean, position + clean.length) >= 0 ||
+    (position > 0 && current[position - 1] !== "\n") ||
+    (position + clean.length < current.length && current[position + clean.length] !== "\n")
+  ))) return;
+  const after = position + (clean ? blockText(clean).length : 0);
+  const body = current.slice(0, position) + summaryBlock(clean) + current.slice(after);
+  return front.open + front.yaml + front.close +
+    front.body.slice(0, region.start.index) + block(body, region.eol) +
+    front.body.slice(region.to + end.length);
 }
 
 function updateBody(before: string, body: string, legacyVariant: string, eol: string) {
@@ -199,6 +280,7 @@ export function noteContent(
   own: Own,
   body: string,
   legacyVariant = body,
+  preserveBody = false,
 ): { text: string; preserved: boolean } {
   if (existing === undefined) {
     const yaml = keys.map((key) => newProperty(key, own[key])).join("");
@@ -210,6 +292,9 @@ export function noteContent(
   const eol = front.open.endsWith("\r\n") ? "\r\n" : "\n";
   const yaml = updateProperties(front.yaml, own, eol);
   if (yaml === undefined) return { text: existing, preserved: true };
+  if (preserveBody || containsSummaryMarker(front.body)) {
+    return { text: front.open + yaml + front.close + front.body, preserved: false };
+  }
   const text = updateBody(front.body, body, legacyVariant, eol);
   return { text: front.open + yaml + front.close + (text ?? front.body), preserved: text === undefined };
 }

@@ -1,5 +1,5 @@
 // Import: one note per Yogurt meeting, found again by its yogurt-id wherever the person moved or renamed it.
-import { freePath, noteBody, noteContent, noteName, ownProperties, summaryBlock, containsSummaryMarker, yogurtIdOf, type Meeting } from "./notes.ts";
+import { freePath, noteBody, noteContent, noteFromTemplate, noteName, ownProperties, summaryBlock, containsSummaryMarker, yogurtIdOf, type Meeting } from "./notes.ts";
 import { getSummary, YogurtError, type Yogurt } from "./yogurt.ts";
 
 /**
@@ -12,6 +12,8 @@ export type Vault = {
   process(path: string, update: (text: string) => string): Promise<void>;
   create(path: string, text: string): Promise<void>;
 };
+
+export type CreateFromTemplate = (path: string, render: (template: string) => string) => Promise<string>;
 
 const PAGE = 100;
 
@@ -43,7 +45,13 @@ async function allMeetings(yogurt: Pick<Yogurt, "call">) {
 export async function importMeetings(
   yogurt: Pick<Yogurt, "call">,
   vault: Vault,
-  settings: { folder: string; includeTranscript: boolean; twoWaySummary?: boolean },
+  settings: {
+    folder: string;
+    includeTranscript: boolean;
+    twoWaySummary?: boolean;
+    createFromTemplate?: CreateFromTemplate;
+    onImported?: (meeting: Meeting, path: string) => void;
+  },
 ): Promise<{ created: number; updated: number; preserved: number; incomplete: number }> {
   const { meetings, incomplete } = await allMeetings(yogurt);
   const notes = vault.notes();
@@ -79,8 +87,14 @@ export async function importMeetings(
         body = noteBody(markdown, settings.includeTranscript);
       }
       const fresh = freePath(settings.folder, noteName(meeting.title, meeting.start), taken);
-      await vault.create(fresh, noteContent(undefined, own, body).text);
-      taken.add(fresh.toLowerCase());
+      let createdPath = fresh;
+      if (settings.createFromTemplate) {
+        createdPath = await settings.createFromTemplate(fresh, (template) => noteFromTemplate(template, meeting, body));
+      } else {
+        await vault.create(fresh, noteContent(undefined, own, body).text);
+      }
+      taken.add(createdPath.toLowerCase());
+      settings.onImported?.(meeting, createdPath);
       created++;
       continue;
     }
@@ -98,6 +112,7 @@ export async function importMeetings(
       });
     }
     if (result.preserved) preserved++;
+    settings.onImported?.(meeting, path);
   }
   return { created, updated, preserved, incomplete };
 }

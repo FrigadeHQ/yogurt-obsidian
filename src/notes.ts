@@ -9,6 +9,8 @@ export type Meeting = {
   start: string;
   attendees: Array<{ name: string }>;
   folders: Array<{ name: string }>;
+  link?: string;
+  recording?: boolean;
 };
 
 /** The properties Yogurt writes. Every other property in a note is the person's and is never touched. */
@@ -107,7 +109,9 @@ export function yogurtIdOf(text: string): string | undefined {
 function updateProperties(source: string, own: Own, eol: string): string | undefined {
   const doc = parseDocument(source);
   const map = doc.contents;
-  if (doc.errors.length || !isMap(map)) return;
+  if (doc.errors.length) return;
+  if (!map) return source + keys.map((key) => newProperty(key, own[key])).join("").replaceAll("\n", eol);
+  if (!isMap(map)) return;
 
   // Use YAML's ranges to replace managed values without reserializing the user's YAML.
   const edits: Array<{ start: number; end: number; text: string }> = [];
@@ -297,4 +301,62 @@ export function noteContent(
   }
   const text = updateBody(front.body, body, legacyVariant, eol);
   return { text: front.open + yaml + front.close + (text ?? front.body), preserved: text === undefined };
+}
+
+const templateFields = /{{(title|date|attendees|meeting-link)}}/g;
+const templateContent = /^{{yogurt-content}}[ \t]*(?:\r?\n|$)/gm;
+
+function markdownField(value: string) {
+  return value.replace(/\s+/g, " ").trim().replace(/[\\`*_{}[\]()#+.!|<>~&]/g, "\\$&");
+}
+
+function meetingLink(link?: string) {
+  if (!link) return "";
+  try {
+    const url = new URL(link);
+    if (url.protocol === "yogurt:" || url.protocol === "https:") {
+      return `[Open in Yogurt](<${url.href.replaceAll("<", "%3C").replaceAll(">", "%3E")}>)`;
+    }
+  } catch {
+    // Older helpers and meetings without a link leave this field empty.
+  }
+  return "";
+}
+
+/** Place the regular import block in a new note without treating the template as Yogurt-owned. */
+export function noteFromTemplate(template: string, meeting: Meeting, body: string): string {
+  const front = frontMatter(template);
+  if (!front && /^\uFEFF?---[ \t]*(?:\r?\n|$)/.test(template)) {
+    throw new Error("The template has an unclosed frontmatter block.");
+  }
+  const eol = (front?.open ?? template).match(/\r?\n/)?.[0] ?? "\n";
+  const own = ownProperties(meeting);
+  const yaml = updateProperties(front?.yaml ?? "", own, eol);
+  if (yaml === undefined) throw new Error("The template needs valid YAML properties.");
+  const close = front?.close ?? "---";
+  const prefix = (front?.open ?? "---" + eol) + yaml + (close.endsWith("\n") ? close : close + eol);
+  const layout = front?.body ?? template;
+  if (layout.split(/\r?\n/).some(isYogurtMarker)) {
+    throw new Error("Use {{yogurt-content}} to place the import. The template already contains Yogurt note markers.");
+  }
+  const slots = [...layout.matchAll(templateContent)];
+  const slot = slots[0];
+  if (slots.length > 1 || isFenced(layout, slot?.index ?? layout.length)) {
+    throw new Error("Use at most one {{yogurt-content}} on its own line outside code fences.");
+  }
+  const fields: Record<string, string> = {
+    title: markdownField(meeting.title),
+    date: own.date,
+    attendees: own.attendees.map(markdownField).join(", "),
+    "meeting-link": meetingLink(meeting.link),
+  };
+  const replaceFields = (text: string) => text.replace(templateFields, (_, key: string) => fields[key]);
+  const imported = block(body, eol);
+  if (slot) {
+    return prefix + replaceFields(layout.slice(0, slot.index)) + imported +
+      eol + replaceFields(layout.slice(slot.index + slot[0].length));
+  }
+  const rendered = replaceFields(layout);
+  const separation = rendered.endsWith(eol + eol) ? "" : !rendered || rendered.endsWith(eol) ? eol : eol + eol;
+  return prefix + rendered + separation + imported + eol;
 }

@@ -40,6 +40,8 @@ createInterface({ input: process.stdin })
         return one ? said(id, exported) : said(id, `No meeting with id "${a.id}".`, true);
       case "get_meeting":
         return one ? said(id, JSON.stringify({ ...brief, myNotes: "", summary })) : said(id, `No meeting with id "${a.id}".`, true);
+      case "get_audio":
+        return said(id, JSON.stringify({ files: one?.audio ?? [] }));
       case "set_summary":
         if (!one || typeof a.markdown !== "string") return said(id, "Invalid summary.", true);
         one.summary = a.markdown;

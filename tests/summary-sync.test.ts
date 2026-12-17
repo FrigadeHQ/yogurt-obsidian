@@ -49,6 +49,7 @@ function fixture(text: string | undefined = build(original)) {
         case "get_meeting": return JSON.stringify({ summary: remote, myNotes: "Private Yogurt notes" });
         case "export_meeting": return `# Test\n\nApril 4\n\n${remote}\n`;
         case "get_transcript": return "[00:04] Dana: Personal transcript text.";
+        case "get_audio": return JSON.stringify({ files: [] });
         case "set_summary":
           if (typeof args.markdown !== "string") throw new Error("Missing summary");
           remote = args.markdown;

@@ -13,10 +13,12 @@ import {
   Setting,
   TFile,
 } from "obsidian";
-import type { Meeting } from "./src/notes.ts";
+import { yogurtIdOf, type Meeting } from "./src/notes.ts";
 import { hideYogurtMarkers } from "./src/preview-markers.ts";
+import { importRecording } from "./src/recordings.ts";
 import { loadSummaryState, SummarySync, type SummaryConflict, type SummaryResolution } from "./src/summary-sync.ts";
 import { importMeetings, type Vault } from "./src/sync.ts";
+import { templateCreator, type TemplateEngine } from "./src/templates.ts";
 import { openYogurt, YogurtError, type Yogurt } from "./src/yogurt.ts";
 
 type Settings = {
@@ -26,10 +28,15 @@ type Settings = {
   insert: "summary" | "link";
   twoWaySummary: boolean;
   summaryPollMinutes: number;
+  templatePath: string;
+  templateEngine: TemplateEngine;
+  autoImportRecordings: boolean;
 };
 const DEFAULTS: Settings = {
   folder: "Yogurt", includeTranscript: false, syncOnStartup: false, insert: "summary",
   twoWaySummary: false, summaryPollMinutes: 5,
+  templatePath: "", templateEngine: "markdown",
+  autoImportRecordings: false,
 };
 const SAVE_DEBOUNCE_MS = 900;
 
@@ -66,12 +73,24 @@ export default class YogurtPlugin extends Plugin {
         insert: "insert" in saved && saved.insert === "link" ? "link" : DEFAULTS.insert,
         twoWaySummary: "twoWaySummary" in saved && saved.twoWaySummary === true,
         summaryPollMinutes: pollMinutes("summaryPollMinutes" in saved ? saved.summaryPollMinutes : undefined),
+        templatePath: "templatePath" in saved && typeof saved.templatePath === "string" ? saved.templatePath : DEFAULTS.templatePath,
+        templateEngine: "templateEngine" in saved && saved.templateEngine === "templater" ? "templater" : DEFAULTS.templateEngine,
+        autoImportRecordings: "autoImportRecordings" in saved && saved.autoImportRecordings === true,
       };
     }
     this.sync = new SummarySync(loadSummaryState(
       saved && typeof saved === "object" && "summarySync" in saved ? saved.summarySync : undefined,
     ));
     this.addCommand({ id: "import", name: "Import meetings", callback: () => this.import() });
+    this.addCommand({
+      id: "import-recording", name: "Import recording for this meeting",
+      checkCallback: (checking) => {
+        const note = this.app.workspace.getActiveFile();
+        if (!note || note.extension !== "md") return false;
+        if (!checking) void this.attachRecording(note);
+        return true;
+      },
+    });
     this.addCommand({
       id: "insert",
       name: "Insert a meeting",
@@ -269,20 +288,45 @@ export default class YogurtPlugin extends Plugin {
     this.importing = true;
     const working = new Notice("Bringing in your meetings from Yogurt…", 0);
     try {
-      const { created, updated, preserved, incomplete } = await this.enqueue(() => withYogurt((yogurt) =>
-        importMeetings(yogurt, this.vault(), {
+      const vault = this.vault();
+      const templatePath = this.settings.templatePath.trim();
+      const createFromTemplate = templatePath ? templateCreator(this.app, vault, templatePath, this.settings.templateEngine) : undefined;
+      const { created, updated, preserved, incomplete, tracks, recordingFailures } = await this.enqueue(() => withYogurt(async (yogurt) => {
+        const recordingNotes: Array<{ id: string; path: string }> = [];
+        const result = await importMeetings(yogurt, vault, {
           folder: normalizePath(this.settings.folder.trim() || DEFAULTS.folder),
           includeTranscript: this.settings.includeTranscript,
           twoWaySummary: this.settings.twoWaySummary,
-        }),
-      ));
+          createFromTemplate,
+          onImported: this.settings.autoImportRecordings ? (meeting, path) => {
+            if (!meeting.recording) recordingNotes.push({ id: meeting.id, path });
+          } : undefined,
+        });
+        let tracks = 0;
+        let recordingFailures = 0;
+        for (const { id, path } of recordingNotes) {
+          if (!this.settings.autoImportRecordings || this.stopped) break;
+          try {
+            const file = this.app.vault.getFileByPath(path);
+            if (!file) { recordingFailures++; continue; }
+            const audio = await importRecording(this.app, yogurt, file, id);
+            tracks += audio.added;
+            if (audio.errors.length) recordingFailures++;
+          } catch {
+            recordingFailures++;
+          }
+        }
+        return { ...result, tracks, recordingFailures };
+      }));
       const status = created || updated || preserved || incomplete
         ? `Yogurt meetings: ${created} new, ${updated} updated.`
         : "Your Yogurt meetings are up to date.";
       const details = [status];
       if (preserved) details.push(`Preserved existing content for ${preserved} meetings that need review.`);
       if (incomplete) details.push("Some meetings may be missing because too many share the same start time.");
-      new Notice(details.join(" "), preserved || incomplete ? 10_000 : undefined);
+      if (tracks) details.push(`Recording tracks added: ${tracks}.`);
+      if (recordingFailures) details.push(`Could not import all recording tracks for ${recordingFailures} meetings. Open a meeting note to retry its recording.`);
+      new Notice(details.join(" "), preserved || incomplete || recordingFailures ? 10_000 : undefined);
     } catch (e) {
       tell(e);
     } finally {
@@ -290,6 +334,23 @@ export default class YogurtPlugin extends Plugin {
       this.importing = false;
     }
     if (this.syncEnabled()) await this.syncSummaries();
+  }
+
+  private async attachRecording(note: TFile) {
+    try {
+      const result = await this.enqueue(async () => {
+        const id = yogurtIdOf(await this.app.vault.read(note));
+        if (!id) throw new YogurtError("Open an imported Yogurt meeting note to attach its recording.");
+        return withYogurt((yogurt) => importRecording(this.app, yogurt, note, id));
+      });
+      const details: string[] = [];
+      if (result.added) details.push(`Recording tracks added: ${result.added}.`);
+      details.push(...result.errors);
+      if (!details.length) details.push(result.missing ? "Yogurt has no saved recording for this meeting." : "The available recording tracks are already attached.");
+      new Notice(details.join(" "), result.errors.length ? 10_000 : undefined);
+    } catch (error) {
+      tell(error);
+    }
   }
 
   private async pickMeeting(editor: Editor, view: MarkdownView | MarkdownFileInfo) {
@@ -448,6 +509,29 @@ class YogurtSettings extends PluginSettingTab {
         },
       },
       {
+        name: "Template file",
+        desc: "Vault-relative path to a Markdown template for new meeting notes. Leave blank for the built-in layout.",
+        render: (setting: Setting) => {
+          setting.addText((field) => field.setPlaceholder("Templates/Meeting.md").setValue(s.templatePath).onChange((value) => {
+            s.templatePath = value;
+            void save();
+          }));
+        },
+      },
+      {
+        name: "Template engine",
+        desc: "Use plain markdown or run the selected template once with Templater.",
+        render: (setting: Setting) => {
+          setting.addDropdown((dropdown) => dropdown
+            .addOptions({ markdown: "Plain markdown", templater: "Templater" })
+            .setValue(s.templateEngine)
+            .onChange((value) => {
+              s.templateEngine = value === "templater" ? "templater" : "markdown";
+              void save();
+            }));
+        },
+      },
+      {
         name: "Include the transcript",
         desc: "Add what was said, line by line, under its own heading at the end of each imported section.",
         render: (setting: Setting) => {
@@ -463,6 +547,16 @@ class YogurtSettings extends PluginSettingTab {
         render: (setting: Setting) => {
           setting.addToggle((t) => t.setValue(s.syncOnStartup).onChange((v) => {
             s.syncOnStartup = v;
+            void save();
+          }));
+        },
+      },
+      {
+        name: "Import recordings automatically",
+        desc: "Copy available audio to the vault when importing meetings. To attach audio on demand, use “Import recording for this meeting”.",
+        render: (setting: Setting) => {
+          setting.addToggle((toggle) => toggle.setValue(s.autoImportRecordings).onChange((value) => {
+            s.autoImportRecordings = value;
             void save();
           }));
         },

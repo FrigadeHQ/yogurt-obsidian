@@ -17,7 +17,7 @@ export const problems = {
   broken: "Yogurt didn't answer. Make sure it's open and up to date, then try again.",
 };
 
-type MeetingTool = "list_meetings" | "get_meeting" | "export_meeting" | "get_transcript" | "set_summary";
+type MeetingTool = "list_meetings" | "get_meeting" | "export_meeting" | "get_transcript" | "get_audio" | "set_summary";
 export type Yogurt = {
   call(name: MeetingTool, args?: Record<string, unknown>): Promise<string>;
   verifySummaryWrite(): Promise<void>;

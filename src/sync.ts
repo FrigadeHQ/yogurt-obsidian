@@ -1,5 +1,5 @@
 // Import: one note per Yogurt meeting, found again by its yogurt-id wherever the person moved or renamed it.
-import { freePath, noteBody, noteContent, noteFromTemplate, noteName, ownProperties, summaryBlock, containsSummaryMarker, yogurtIdOf, type Meeting } from "./notes.ts";
+import { freePath, meetingDay, noteBody, noteContent, noteFromTemplate, noteName, ownProperties, summaryBlock, containsSummaryMarker, yogurtIdOf, type Meeting } from "./notes.ts";
 import { getSummary, YogurtError, type Yogurt } from "./yogurt.ts";
 
 /**
@@ -17,8 +17,27 @@ export type CreateFromTemplate = (path: string, render: (template: string) => st
 
 const PAGE = 100;
 
+export type MeetingList = { meetings: Meeting[]; incomplete: number };
+export type ImportFilters = { folder: string; from: string; to: string };
+
+export function folderKey({ id, name }: Meeting["folders"][number]): string {
+  return id ? `id:${id}` : `name:${name}`;
+}
+
+export function filterMeetings({ meetings, incomplete }: MeetingList, { folder, from, to }: ImportFilters): MeetingList {
+  return {
+    incomplete,
+    meetings: meetings.filter((meeting) => {
+      if (folder && !meeting.folders.some((entry) => folderKey(entry) === folder)) return false;
+      if (!from && !to) return true;
+      const date = meetingDay(meeting.start);
+      return !!date && (!from || date >= from) && (!to || date <= to);
+    }),
+  };
+}
+
 /** Recover meetings that tie at a page boundary. An entire page of ties can still be truncated. */
-async function allMeetings(yogurt: Pick<Yogurt, "call">) {
+export async function allMeetings(yogurt: Pick<Yogurt, "call">): Promise<MeetingList> {
   const all = new Map<string, Meeting>();
   let before: string | undefined;
   let incomplete = 0;
@@ -52,8 +71,10 @@ export async function importMeetings(
     createFromTemplate?: CreateFromTemplate;
     onImported?: (meeting: Meeting, path: string) => void;
   },
+  selection?: MeetingList,
 ): Promise<{ created: number; updated: number; preserved: number; incomplete: number }> {
-  const { meetings, incomplete } = await allMeetings(yogurt);
+  const { meetings, incomplete } = selection ?? await allMeetings(yogurt);
+  if (!meetings.length) return { created: 0, updated: 0, preserved: 0, incomplete };
   const notes = vault.notes();
   const byId = new Map<string, string | null>();
   for (const note of notes) {
@@ -91,7 +112,7 @@ export async function importMeetings(
       if (settings.createFromTemplate) {
         createdPath = await settings.createFromTemplate(fresh, (template) => noteFromTemplate(template, meeting, body));
       } else {
-        await vault.create(fresh, noteContent(undefined, own, body).text);
+        await vault.create(fresh, noteContent(undefined, own, body, undefined, false, meeting.link).text);
       }
       taken.add(createdPath.toLowerCase());
       settings.onImported?.(meeting, createdPath);
@@ -103,10 +124,11 @@ export async function importMeetings(
     const markdown = preserveBody ? "" : await yogurt.call("export_meeting", { id: meeting.id });
     const body = noteBody(markdown, settings.includeTranscript);
     const legacy = noteBody(markdown, !settings.includeTranscript);
-    let result = noteContent(before, own, body, legacy, preserveBody);
+    const render = (text: string) => noteContent(text, own, body, legacy, preserveBody, meeting.link);
+    let result = render(before);
     if (result.text !== before) {
       await vault.process(path, (current) => {
-        if (current !== before) result = noteContent(current, own, body, legacy, preserveBody);
+        if (current !== before) result = render(current);
         if (result.text !== current) updated++;
         return result.text;
       });

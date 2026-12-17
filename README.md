@@ -4,7 +4,7 @@
 
 This plugin brings your Yogurt meetings into your Obsidian vault.
 
-- **Import meetings:** one note per meeting, in a folder of your choice (`Yogurt` to start). Run it again any time: new meetings get a note, changed ones are updated, and the rest are left alone.
+- **Import meetings:** choose a Yogurt folder, a date range, or both. Review the matching meetings before confirming. Both dates are inclusive and use your computer's time zone. Matching meetings get one note each in your chosen vault folder (`Yogurt` to start), with an **Open in Yogurt** link when available.
 - **Insert a meeting:** pick one of your recent meetings and put its summary where your cursor is, or a link to its note.
 
 Each note has these properties, which Yogurt keeps up to date:
@@ -34,7 +34,7 @@ An import may report an incomplete history if a full page of meetings shares one
 
 - **Folder:** where new meeting notes go.
 - **Include the transcript:** add what was said under its own heading at the end of each note. Off to start.
-- **Import when Obsidian opens:** bring in new and changed meetings each time you open Obsidian. Off to start.
+- **Import when Obsidian opens:** apply the filters from your last confirmed import at startup. The first run opens the preview so you can choose the filters. Off to start.
 - **Insert a meeting as:** its summary, or a link to its note (once the meeting is imported).
 
 ## Note templates

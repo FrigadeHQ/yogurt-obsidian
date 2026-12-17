@@ -14,3 +14,13 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.yogurt-import-preview {
+  max-height: 36vh;
+  overflow: auto;
+  padding-inline-start: var(--size-4-6);
+}
+
+.yogurt-import-preview li {
+  margin-block-end: var(--size-4-2);
+}

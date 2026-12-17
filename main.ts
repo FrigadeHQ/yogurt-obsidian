@@ -13,11 +13,12 @@ import {
   Setting,
   TFile,
 } from "obsidian";
+import { ImportPreview, loadImportFilters, noFilters } from "./src/import-preview.ts";
 import { yogurtIdOf, type Meeting } from "./src/notes.ts";
 import { hideYogurtMarkers } from "./src/preview-markers.ts";
 import { importRecording } from "./src/recordings.ts";
 import { loadSummaryState, SummarySync, type SummaryConflict, type SummaryResolution } from "./src/summary-sync.ts";
-import { importMeetings, type Vault } from "./src/sync.ts";
+import { allMeetings, filterMeetings, importMeetings, type ImportFilters, type MeetingList, type Vault } from "./src/sync.ts";
 import { templateCreator, type TemplateEngine } from "./src/templates.ts";
 import { openYogurt, YogurtError, type Yogurt } from "./src/yogurt.ts";
 
@@ -48,6 +49,9 @@ function pollMinutes(value: unknown): number {
 export default class YogurtPlugin extends Plugin {
   settings: Settings = { ...DEFAULTS };
   private importing = false;
+  private loadingPreview = false;
+  private importPreview?: ImportPreview;
+  private importFilters?: ImportFilters;
   private sync = new SummarySync(loadSummaryState(undefined));
   private jobs: Promise<void> = Promise.resolve();
   private saving: Promise<void> = Promise.resolve();
@@ -81,7 +85,8 @@ export default class YogurtPlugin extends Plugin {
     this.sync = new SummarySync(loadSummaryState(
       saved && typeof saved === "object" && "summarySync" in saved ? saved.summarySync : undefined,
     ));
-    this.addCommand({ id: "import", name: "Import meetings", callback: () => this.import() });
+    this.importFilters = loadImportFilters(saved && typeof saved === "object" && "importFilters" in saved ? saved.importFilters : undefined);
+    this.addCommand({ id: "import", name: "Import meetings", callback: () => void this.previewImport() });
     this.addCommand({
       id: "import-recording", name: "Import recording for this meeting",
       checkCallback: (checking) => {
@@ -112,20 +117,26 @@ export default class YogurtPlugin extends Plugin {
     }));
     this.app.workspace.onLayoutReady(() => {
       this.ready = true;
-      if (this.settings.syncOnStartup) void this.import();
+      if (this.settings.syncOnStartup) {
+        if (this.importFilters) void this.import(undefined, this.importFilters).then(() => this.syncSummaries());
+        else void this.previewImport();
+      }
       this.configureSummaryPolling();
-      if (this.syncEnabled() && !this.settings.syncOnStartup) void this.syncSummaries();
+      if (this.syncEnabled() && !this.importing) void this.syncSummaries();
     });
   }
 
   saveSettings() {
-    const save = this.saving.then(() => this.saveData({ ...this.settings, summarySync: this.sync.state() }));
+    const save = this.saving.then(() => this.saveData({
+      ...this.settings, importFilters: this.importFilters, summarySync: this.sync.state(),
+    }));
     this.saving = save.catch(() => undefined);
     return save;
   }
 
   onunload() {
     this.stopped = true;
+    this.importPreview?.close();
     this.configureSummaryPolling();
   }
 
@@ -283,25 +294,48 @@ export default class YogurtPlugin extends Plugin {
     };
   }
 
-  async import() {
-    if (this.importing) return;
+  private async previewImport() {
+    if (this.stopped || this.importing || this.importPreview || this.loadingPreview) return;
+    this.loadingPreview = true;
+    const working = new Notice("Loading Yogurt meetings…", 0);
+    try {
+      const catalog = await this.enqueue(() => withYogurt(allMeetings));
+      if (this.stopped) return;
+      this.importPreview = new ImportPreview(this.app, catalog, { ...(this.importFilters ?? noFilters) },
+        (selection, filters) => void this.import(selection, filters),
+        () => { this.importPreview = undefined; },
+      );
+      this.importPreview.open();
+    } catch (error) {
+      tell(error);
+    } finally {
+      working.hide();
+      this.loadingPreview = false;
+    }
+  }
+
+  async import(selection?: MeetingList, filters?: ImportFilters) {
+    if (this.importing || this.stopped) return;
     this.importing = true;
     const working = new Notice("Bringing in your meetings from Yogurt…", 0);
+    const paths = new Set<string>();
     try {
       const vault = this.vault();
       const templatePath = this.settings.templatePath.trim();
       const createFromTemplate = templatePath ? templateCreator(this.app, vault, templatePath, this.settings.templateEngine) : undefined;
       const { created, updated, preserved, incomplete, tracks, recordingFailures } = await this.enqueue(() => withYogurt(async (yogurt) => {
         const recordingNotes: Array<{ id: string; path: string }> = [];
+        const matching = selection ?? (filters ? filterMeetings(await allMeetings(yogurt), filters) : undefined);
         const result = await importMeetings(yogurt, vault, {
           folder: normalizePath(this.settings.folder.trim() || DEFAULTS.folder),
           includeTranscript: this.settings.includeTranscript,
           twoWaySummary: this.settings.twoWaySummary,
           createFromTemplate,
-          onImported: this.settings.autoImportRecordings ? (meeting, path) => {
-            if (!meeting.recording) recordingNotes.push({ id: meeting.id, path });
-          } : undefined,
-        });
+          onImported: (meeting, path) => {
+            paths.add(path);
+            if (this.settings.autoImportRecordings && !meeting.recording) recordingNotes.push({ id: meeting.id, path });
+          },
+        }, matching);
         let tracks = 0;
         let recordingFailures = 0;
         for (const { id, path } of recordingNotes) {
@@ -327,13 +361,17 @@ export default class YogurtPlugin extends Plugin {
       if (tracks) details.push(`Recording tracks added: ${tracks}.`);
       if (recordingFailures) details.push(`Could not import all recording tracks for ${recordingFailures} meetings. Open a meeting note to retry its recording.`);
       new Notice(details.join(" "), preserved || incomplete || recordingFailures ? 10_000 : undefined);
+      if (selection && filters) {
+        this.importFilters = filters;
+        await this.saveSettings();
+      }
     } catch (e) {
       tell(e);
     } finally {
       working.hide();
       this.importing = false;
     }
-    if (this.syncEnabled()) await this.syncSummaries();
+    if (paths.size && this.syncEnabled() && (selection || !filters)) await this.syncSummaries(false, paths);
   }
 
   private async attachRecording(note: TFile) {
@@ -543,7 +581,7 @@ class YogurtSettings extends PluginSettingTab {
       },
       {
         name: "Import when Obsidian opens",
-        desc: "Bring in new and changed meetings each time you open Obsidian. Yogurt needs to be open.",
+        desc: "Use the filters from your last confirmed import. On first use, review the preview to choose filters. Yogurt needs to be open.",
         render: (setting: Setting) => {
           setting.addToggle((t) => t.setValue(s.syncOnStartup).onChange((v) => {
             s.syncOnStartup = v;

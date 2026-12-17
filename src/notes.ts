@@ -8,7 +8,7 @@ export type Meeting = {
   title: string;
   start: string;
   attendees: Array<{ name: string }>;
-  folders: Array<{ name: string }>;
+  folders: Array<{ id?: string; name: string }>;
   link?: string;
   recording?: boolean;
 };
@@ -18,6 +18,11 @@ type Own = { "yogurt-id": string; date: string; attendees: string[]; folders: st
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const day = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+export function meetingDay(start: string): string {
+  const date = new Date(start);
+  return Number.isFinite(date.getTime()) ? day(date) : "";
+}
 
 export function ownProperties(m: Meeting): Own {
   const d = new Date(m.start);
@@ -285,10 +290,11 @@ export function noteContent(
   body: string,
   legacyVariant = body,
   preserveBody = false,
+  link?: string,
 ): { text: string; preserved: boolean } {
   if (existing === undefined) {
     const yaml = keys.map((key) => newProperty(key, own[key])).join("");
-    return { text: `---\n${yaml}---\n\n${block(body, "\n")}\n`, preserved: false };
+    return { text: withMeetingLink(`---\n${yaml}---\n\n${block(body, "\n")}\n`, link), preserved: false };
   }
 
   const front = frontMatter(existing);
@@ -296,11 +302,12 @@ export function noteContent(
   const eol = front.open.endsWith("\r\n") ? "\r\n" : "\n";
   const yaml = updateProperties(front.yaml, own, eol);
   if (yaml === undefined) return { text: existing, preserved: true };
-  if (preserveBody || containsSummaryMarker(front.body)) {
-    return { text: front.open + yaml + front.close + front.body, preserved: false };
-  }
-  const text = updateBody(front.body, body, legacyVariant, eol);
-  return { text: front.open + yaml + front.close + (text ?? front.body), preserved: text === undefined };
+  const text = preserveBody || containsSummaryMarker(front.body)
+    ? front.body : updateBody(front.body, body, legacyVariant, eol);
+  return {
+    text: withMeetingLink(front.open + yaml + front.close + (text ?? front.body), link),
+    preserved: text === undefined,
+  };
 }
 
 const templateFields = /{{(title|date|attendees|meeting-link)}}/g;
@@ -321,6 +328,22 @@ function meetingLink(link?: string) {
     // Older helpers and meetings without a link leave this field empty.
   }
   return "";
+}
+
+// Keep the link outside the managed meeting and summary regions.
+function withMeetingLink(text: string, url?: string): string {
+  const link = meetingLink(url);
+  if (!link || text.includes(link)) return text;
+  const front = frontMatter(text);
+  if (!front) return text;
+  const eol = front.open.endsWith("\r\n") ? "\r\n" : "\n";
+  const marker = " <!-- yogurt:link -->";
+  const line = link + marker;
+  const current = /^\[Open in Yogurt\]\(<[^>\r\n]+>\) <!-- yogurt:link -->(?=\r?$)/m.exec(front.body);
+  const body = current && !isFenced(front.body, current.index)
+    ? front.body.slice(0, current.index) + line + front.body.slice(current.index + current[0].length)
+    : eol + line + eol + (front.body.startsWith(eol) ? front.body : eol + front.body);
+  return front.open + front.yaml + (front.close.endsWith("\n") ? front.close : front.close + eol) + body;
 }
 
 /** Place the regular import block in a new note without treating the template as Yogurt-owned. */
@@ -353,10 +376,10 @@ export function noteFromTemplate(template: string, meeting: Meeting, body: strin
   const replaceFields = (text: string) => text.replace(templateFields, (_, key: string) => fields[key]);
   const imported = block(body, eol);
   if (slot) {
-    return prefix + replaceFields(layout.slice(0, slot.index)) + imported +
-      eol + replaceFields(layout.slice(slot.index + slot[0].length));
+    return withMeetingLink(prefix + replaceFields(layout.slice(0, slot.index)) + imported +
+      eol + replaceFields(layout.slice(slot.index + slot[0].length)), meeting.link);
   }
   const rendered = replaceFields(layout);
   const separation = rendered.endsWith(eol + eol) ? "" : !rendered || rendered.endsWith(eol) ? eol : eol + eol;
-  return prefix + rendered + separation + imported + eol;
+  return withMeetingLink(prefix + rendered + separation + imported + eol, meeting.link);
 }

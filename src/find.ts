@@ -8,18 +8,17 @@ type Env = Record<string, string | undefined>;
 function profileFolder(platform: string, env: Env, home: string): string | undefined {
   const path = platform === "win32" ? nodePath.win32 : nodePath.posix;
   if (env.YOGURT_USER_DATA) return env.YOGURT_USER_DATA;
-  if (platform === "darwin") return path.join(home, "Library", "Application Support", "Yogurt");
   if (platform === "win32") return env.APPDATA ? path.join(env.APPDATA, "Yogurt") : undefined;
   return path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "Yogurt");
 }
 
 function helperPlaces(platform: string, env: Env, home: string, read: (file: string) => string | undefined): string[] {
   const path = platform === "win32" ? nodePath.win32 : nodePath.posix;
-  const profile = profileFolder(platform, env, home);
   if (platform === "darwin") {
     const inside = ["Yogurt.app", "Contents", "Resources", "bin", "yogurt-mcp"];
     return [path.join("/Applications", ...inside), path.join(home, "Applications", ...inside)];
   }
+  const profile = profileFolder(platform, env, home);
   if (platform === "win32") {
     const inside = ["resources", "bin", "yogurt-mcp.exe"];
     // Yogurt writes where it was installed each time it opens, which covers a folder the person chose
@@ -35,8 +34,8 @@ function helperPlaces(platform: string, env: Env, home: string, read: (file: str
 
 /** The helper, or undefined when Yogurt isn't installed (or, on Windows and Linux, hasn't been opened yet). YOGURT_MCP_HELPER wins. */
 export function findHelper({
-  platform = process.platform as string,
-  env = process.env as Env,
+  platform = process.platform,
+  env = process.env,
   home = env.HOME || env.USERPROFILE || "",
   runs = canRun,
   read = readText,

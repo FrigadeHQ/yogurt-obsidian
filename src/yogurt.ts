@@ -1,6 +1,7 @@
 // Talks to Yogurt on this computer: starts the helper the installed app ships and speaks MCP to it over stdio,
 // one JSON-RPC message a line. Nothing goes over the network.
 import { spawn } from "node:child_process";
+import { clearTimeout as clearNodeTimeout, setTimeout as setNodeTimeout } from "node:timers";
 import { findHelper } from "./find.ts";
 
 export class YogurtError extends Error {}
@@ -29,7 +30,7 @@ export function openYogurt(): Promise<Yogurt> {
 export async function connect(command: string, args: string[] = [], env: NodeJS.ProcessEnv = process.env): Promise<Yogurt> {
   // never start Yogurt by itself: the person opens it
   const child = spawn(command, args, { env: { ...env, YOGURT_MCP_NO_LAUNCH: "1" }, windowsHide: true });
-  const waiting = new Map<number, { resolve: (r: any) => void; reject: (e: Error) => void }>();
+  const waiting = new Map<number, { resolve: (r: unknown) => void; reject: (e: Error) => void }>();
   let next = 1;
   let stderr = "";
   let ended: YogurtError | undefined;
@@ -52,29 +53,33 @@ export async function connect(command: string, args: string[] = [], env: NodeJS.
       const line = buffer.slice(0, i).trim();
       buffer = buffer.slice(i + 1);
       if (!line) continue;
-      let message;
+      let message: unknown;
       try {
         message = JSON.parse(line);
       } catch {
         continue;
       }
+      if (!message || typeof message !== "object" || !("id" in message) || typeof message.id !== "number") continue;
       const w = waiting.get(message.id);
       if (!w) continue;
       waiting.delete(message.id);
-      if (message.error) w.reject(new YogurtError(problems.broken));
-      else w.resolve(message.result);
+      if ("result" in message) w.resolve(message.result);
+      else w.reject(new YogurtError(problems.broken));
     }
   });
 
+  const timers = typeof window === "undefined"
+    ? { setTimeout: setNodeTimeout, clearTimeout: clearNodeTimeout }
+    : window;
   const ask = (method: string, params: object, ms: number) =>
-    new Promise<any>((resolve, reject) => {
+    new Promise<unknown>((resolve, reject) => {
       if (ended) return reject(ended);
       const id = next++;
-      const timer = setTimeout(() => {
+      const timer = timers.setTimeout(() => {
         waiting.delete(id);
         reject(new YogurtError(problems.slow));
       }, ms);
-      const done = <T>(f: (v: T) => void) => (v: T) => (clearTimeout(timer), f(v));
+      const done = <T>(f: (v: T) => void) => (v: T) => (timers.clearTimeout(timer), f(v));
       waiting.set(id, { resolve: done(resolve), reject: done(reject) });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
@@ -82,8 +87,8 @@ export async function connect(command: string, args: string[] = [], env: NodeJS.
     child.stdin.end();
     if (child.exitCode !== null || child.signalCode !== null) return;
     // the helper ends when its input does; this is for one that hangs. Obsidian's timers are the browser's: no unref.
-    const timer = setTimeout(() => child.kill(), 2000);
-    child.once("close", () => clearTimeout(timer));
+    const timer = timers.setTimeout(() => child.kill(), 2000);
+    child.once("close", () => timers.clearTimeout(timer));
   };
 
   try {
@@ -97,8 +102,15 @@ export async function connect(command: string, args: string[] = [], env: NodeJS.
     close,
     async call(name, args = {}) {
       const result = await ask("tools/call", { name, arguments: args }, 30_000);
-      const text = (result?.content ?? []).map((part: { text?: string }) => part.text ?? "").join("\n");
-      if (!result?.isError) return text;
+      if (!result || typeof result !== "object" || !("content" in result) || !Array.isArray(result.content)) {
+        throw new YogurtError(problems.broken);
+      }
+      const text = result.content
+        .map((part: unknown) =>
+          part && typeof part === "object" && "text" in part && typeof part.text === "string" ? part.text : "",
+        )
+        .join("\n");
+      if (!("isError" in result) || result.isError !== true) return text;
       if (/connecting AI apps turned off/i.test(text)) throw new YogurtError(problems.access);
       if (/isn't running|is closed/i.test(text)) throw new YogurtError(problems.closed);
       throw new YogurtError(`Yogurt couldn't do that: ${text}`);

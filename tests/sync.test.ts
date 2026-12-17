@@ -65,7 +65,14 @@ function memoryVault() {
     unindexed,
     notes: () => [...files].map(([path, text]) => (unindexed.has(path) ? { path, unread: true } : { path, id: idOf(text) })),
     read: async (path: string) => files.get(path)!,
-    write: async (path: string, text: string) => void (writes.push(path), files.set(path, text)),
+    process: async (path: string, update: (text: string) => string) => {
+      const before = files.get(path)!;
+      const after = update(before);
+      if (before !== after) {
+        writes.push(path);
+        files.set(path, after);
+      }
+    },
     create: async (path: string, text: string) => void (writes.push(path), files.set(path, text)),
   };
 }
@@ -82,7 +89,7 @@ async function run(vault: ReturnType<typeof memoryVault>, includeTranscript = fa
 test("the first import makes a note per meeting, with Yogurt's properties and no transcript", async () => {
   const vault = memoryVault();
   vault.files.set("Yogurt/Weekly sync 2026-11-10.md", "Someone else's note");
-  assert.deepEqual(await run(vault), { created: 3, updated: 0 });
+  assert.deepEqual(await run(vault), { created: 3, updated: 0, preserved: 0, incomplete: 0 });
   assert.deepEqual([...vault.files.keys()].sort(), [
     "Yogurt/Budget review Q3 Q4 2026-11-03.md",
     "Yogurt/Weekly sync 2026-11-10 (2).md",
@@ -90,9 +97,9 @@ test("the first import makes a note per meeting, with Yogurt's properties and no
     "Yogurt/Weekly sync 2026-11-10.md",
   ]);
   assert.equal(vault.files.get("Yogurt/Weekly sync 2026-11-10.md"), "Someone else's note");
-  assert.equal(
-    vault.files.get("Yogurt/Budget review Q3 Q4 2026-11-03.md"),
-    "---\nyogurt-id: m-budget\ndate: 2026-11-03T15:00\nattendees:\n  - Priya Nair\n  - Dana Lund\nfolders:\n  - Planning\n---\n\nNovember 3, 2026\n\n## Decisions\n\n- Launch moves to March.\n",
+  assert.match(
+    vault.files.get("Yogurt/Budget review Q3 Q4 2026-11-03.md")!,
+    /^---\nyogurt-id: m-budget\ndate: 2026-11-03T15:00\nattendees:\n  - Priya Nair\n  - Dana Lund\nfolders:\n  - Planning\n---\n\n<!-- yogurt:begin [a-f0-9]{64} -->\nNovember 3, 2026\n\n## Decisions\n\n- Launch moves to March\.\n<!-- yogurt:end -->\n$/,
   );
 });
 
@@ -100,7 +107,7 @@ test("importing again writes nothing when nothing changed", async () => {
   const vault = memoryVault();
   await run(vault);
   vault.writes.length = 0;
-  assert.deepEqual(await run(vault), { created: 0, updated: 0 });
+  assert.deepEqual(await run(vault), { created: 0, updated: 0, preserved: 0, incomplete: 0 });
   assert.deepEqual(vault.writes, []);
 });
 
@@ -116,7 +123,7 @@ test("a renamed, moved note with the person's own properties is updated in place
     m.id === "m-budget" ? { ...m, folders: [...m.folders, { id: "f-2", name: "Finance" }], exported: m.exported.replace("March", "April") } : m,
   );
   vault.writes.length = 0;
-  assert.deepEqual(await run(vault, true), { created: 0, updated: 1 });
+  assert.deepEqual(await run(vault, true), { created: 0, updated: 1, preserved: 0, incomplete: 0 });
   assert.deepEqual(vault.writes, ["Projects/Launch budget.md"]);
   const now = vault.files.get("Projects/Launch budget.md")!;
   assert.match(now, /^---\nproject: "\[\[Launch\]\]"\nyogurt-id: m-budget\n/);
@@ -130,7 +137,7 @@ test("notes Obsidian hasn't indexed yet are read, so they aren't imported twice"
   await run(vault);
   for (const path of vault.files.keys()) vault.unindexed.add(path);
   vault.writes.length = 0;
-  assert.deepEqual(await run(vault), { created: 0, updated: 0 });
+  assert.deepEqual(await run(vault), { created: 0, updated: 0, preserved: 0, incomplete: 0 });
   assert.deepEqual(vault.writes, []);
 });
 
@@ -179,18 +186,43 @@ test("a long history is read a page at a time, all of it", async () => {
     exported: `# Standup ${i}\n`,
     summary: null,
   }));
-  assert.deepEqual(await run(memoryVault()), { created: 230, updated: 0 });
+  assert.deepEqual(await run(memoryVault()), { created: 230, updated: 0, preserved: 0, incomplete: 0 });
 });
 
 test("works with the browser's timers, which Obsidian's window has (numbers, no unref)", async () => {
   const real = globalThis.setTimeout;
   const browserLike = (f: () => void, ms?: number) => Number(real(f, ms));
-  globalThis.setTimeout = browserLike as unknown as typeof setTimeout;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { setTimeout: browserLike, clearTimeout: globalThis.clearTimeout },
+  });
   try {
     await assert.rejects(yogurtWith({ FAKE_SCENARIO: "closed" }), { message: problems.closed });
     const yogurt = await yogurtWith();
     yogurt.close();
   } finally {
-    globalThis.setTimeout = real;
+    Reflect.deleteProperty(globalThis, "window");
   }
+});
+
+test("imports every meeting when a timestamp tie fits on one page", async () => {
+  const template = meetings[0];
+  meetings = Array.from({ length: 103 }, (_, index) => ({
+    ...template,
+    id: `tie-${index}`,
+    start: new Date(index < 98 ? Date.UTC(2026, 1, 1, index) : Date.UTC(2026, 0, 1)).toISOString(),
+  }));
+  assert.deepEqual(await run(memoryVault()), { created: 103, updated: 0, preserved: 0, incomplete: 0 });
+});
+
+test("reports a saturated timestamp and still imports older meetings", async () => {
+  const template = meetings[0];
+  meetings = Array.from({ length: 102 }, (_, index) => ({
+    ...template,
+    id: `saturated-${index}`,
+    start: index < 101 ? "2026-01-02T00:00:00.000Z" : "2026-01-01T00:00:00.000Z",
+  }));
+  const vault = memoryVault();
+  assert.deepEqual(await run(vault), { created: 101, updated: 0, preserved: 0, incomplete: 1 });
+  assert.ok([...vault.files.values()].some((note) => note.includes("yogurt-id: saturated-101")));
 });

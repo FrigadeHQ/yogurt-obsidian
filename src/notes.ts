@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { isMap, isScalar, isSeq, parseDocument } from "yaml";
+
 // What a meeting's note says: its file name, the properties Yogurt owns and its text. Pure, so it is tested on its own.
 
 export type Meeting = {
@@ -9,7 +12,7 @@ export type Meeting = {
 };
 
 /** The properties Yogurt writes. Every other property in a note is the person's and is never touched. */
-export type Own = { "yogurt-id": string; date: string; attendees: string[]; folders: string[] };
+type Own = { "yogurt-id": string; date: string; attendees: string[]; folders: string[] };
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const day = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -28,13 +31,20 @@ export function ownProperties(m: Meeting): Own {
 /** "<title> <day>": nothing a file name can't hold, nor what breaks an Obsidian link ([ ] # ^ |) */
 export function noteName(title: string, start: string): string {
   const clean = title
+    // eslint-disable-next-line no-control-regex -- Filesystem names cannot contain control characters.
     .replace(/[\\/:*?"<>|[\]#^\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^\.+|\.+$/g, "")
     .trim();
   // cut by whole characters, never through an emoji
-  const short = Array.from(clean).slice(0, 80).join("").trim();
+  // Reserve room for the date, extension, and a collision suffix within 255 UTF-8 bytes.
+  let short = "";
+  for (const character of Array.from(clean).slice(0, 80)) {
+    if (Buffer.byteLength(short + character) > 220) break;
+    short += character;
+  }
+  short = short.trim();
   return `${short || "Meeting"} ${day(new Date(start))}`;
 }
 
@@ -52,71 +62,154 @@ export function freePath(folder: string, stem: string, taken: Set<string>): stri
  */
 export function noteBody(markdown: string, includeTranscript: boolean): string {
   // no title heading: Obsidian already shows the file name, which is the title, above the note
-  const exported = markdown.replace(/^# [^\n]*\n+/, "");
+  const exported = markdown.replace(/\r\n/g, "\n").replace(/^# [^\n]*\n+/, "");
   if (includeTranscript) return exported;
-  const starts = [...exported.matchAll(/\n## [^\n]+\n\n\*\*[^\n]+\*\* \(\d+:\d\d(?::\d\d)?\)\n/g)];
+  const starts = [...exported.matchAll(/(?:^|\n)## [^\n]+\n\n\*\*[^\n]+\*\* \(\d+:\d\d(?::\d\d)?\)(?:\n|$)/g)];
   const at = starts.at(-1)?.index;
   return at === undefined ? exported : exported.slice(0, at);
 }
 
-// a plain YAML word can't start with these, look like a number, true/false/null, or hold ": " or " #"
-const needsQuotes = (s: string) =>
-  !s ||
-  /^[\s\-?:,[\]{}#&*!|>'"%@`]|\s$|: | #|:$|\n/.test(s) ||
-  /^(true|false|yes|no|on|off|null|~|[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?)$/i.test(s);
-const scalar = (s: string) => (needsQuotes(s) ? JSON.stringify(s) : s);
-
-function render(key: keyof Own, value: Own[keyof Own]): string[] {
-  // the date stays unquoted, so Obsidian reads it as a date
-  if (!Array.isArray(value)) return [`${key}: ${key === "date" ? value : scalar(value)}`];
-  if (!value.length) return [`${key}: []`];
-  return [`${key}:`, ...value.map((v) => `  - ${scalar(v)}`)];
+const keys = ["yogurt-id", "date", "attendees", "folders"] as const;
+function scalar(value: string) {
+  // Quote anything that could be interpreted as YAML syntax or a non-string scalar.
+  // eslint-disable-next-line no-control-regex -- Control characters require YAML escaping.
+  if (!value || /^[\s\-?:,[\]{}#&*!|>'"%@`]|\s$|: | #|:$|[\u0000-\u001f\u007f]/.test(value) ||
+      /^(yes|no|on|off)$/i.test(value)) return JSON.stringify(value);
+  const parsed = parseDocument(value);
+  return parsed.errors.length === 0 && isScalar(parsed.contents) && parsed.contents.value === value
+    ? value
+    : JSON.stringify(value);
 }
+const inlineValue = (value: Own[keyof Own]) => JSON.stringify(value);
 
-/** the key a top-level front matter line starts, or undefined for a line inside the one before it */
-function keyOf(line: string): string | undefined {
-  const m = /^(?:"([^"]*)"|'([^']*)'|([^\s#\-:'"][^:]*?))\s*:(?:\s|$)/.exec(line);
-  return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
-}
-
-/** The note's front matter lines; none when it has no front matter */
-function frontMatter(text: string): string[] {
-  const m = /^---\r?\n([\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(text);
-  return m ? (m[1] ?? "").split(/\r?\n/).slice(0, -1) : [];
-}
-
-/** The meeting a note is of, from its text: for notes Obsidian hasn't indexed yet */
-export function yogurtIdOf(text: string): string | undefined {
-  for (const line of frontMatter(text)) {
-    const m = /^(["']?)yogurt-id\1\s*:\s*(.*?)(?:\s+#.*)?$/.exec(line);
-    if (m) return m[2].replace(/^(["'])(.*)\1$/, "$2") || undefined;
+function newProperty(key: keyof Own, value: Own[keyof Own], indent = ""): string {
+  if (Array.isArray(value) && value.length) {
+    return `${indent}${key}:\n${value.map((item) => `${indent}  - ${scalar(item)}\n`).join("")}`;
   }
+  return `${indent}${key}: ${typeof value === "string" ? (key === "date" ? value : scalar(value)) : inlineValue(value)}\n`;
 }
 
-/**
- * The whole note: the person's own properties exactly as they were, Yogurt's replaced where they stand (added at the
- * end when missing), then the meeting's text. Gives back the same text when nothing changed, so there is nothing to write.
- */
-export function noteContent(existing: string | undefined, own: Own, body: string): string {
-  const lines = existing === undefined ? [] : frontMatter(existing);
-  const out: string[] = [];
-  const written = new Set<string>();
-  let skipping = false;
-  for (const line of lines) {
-    const key = keyOf(line);
-    if (key === undefined) {
-      // a list item or nested line belongs to the key above it; a comment is always the person's
-      if (!skipping || line.startsWith("#")) out.push(line);
+function frontMatter(text: string) {
+  const match = /^(\uFEFF?---[ \t]*\r?\n)((?:[\s\S]*?\r?\n)?)(---[ \t]*(?:\r?\n|$))/.exec(text);
+  if (!match) return;
+  return { open: match[1], yaml: match[2], close: match[3], body: text.slice(match[0].length) };
+}
+
+/** Read the ID when Obsidian hasn't indexed the note yet. */
+export function yogurtIdOf(text: string): string | undefined {
+  const front = frontMatter(text);
+  if (!front) return;
+  const doc = parseDocument(front.yaml);
+  const id = doc.get("yogurt-id");
+  if (typeof id === "string" || typeof id === "number") return String(id);
+}
+
+function updateProperties(source: string, own: Own, eol: string): string | undefined {
+  const doc = parseDocument(source);
+  const map = doc.contents;
+  if (doc.errors.length || !isMap(map)) return;
+
+  // Use YAML's ranges to replace managed values without reserializing the user's YAML.
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const missing: Array<keyof Own> = [];
+  for (const key of keys) {
+    const pair = map.items.find((item) => isScalar(item.key) && item.key.value === key);
+    if (!pair) {
+      missing.push(key);
       continue;
     }
-    skipping = key in own;
-    if (!skipping) out.push(line);
-    else if (!written.has(key)) {
-      written.add(key);
-      out.push(...render(key as keyof Own, own[key as keyof Own]));
+    const node = pair.value;
+    const value = own[key];
+    if (!node?.range) return;
+    if (isScalar(node) && node.value === value) continue;
+    if (Array.isArray(value) && isSeq(node) && node.items.length === value.length &&
+        node.items.every((item, index) => isScalar(item) && item.value === value[index])) continue;
+
+    const [start, end] = node.range;
+    const previous = source.slice(start, end);
+    const lineStart = source.lastIndexOf("\n", start - 1) + 1;
+    const prefix = source.slice(lineStart, start);
+    let text = key === "date" ? own.date : inlineValue(value);
+    if (!map.flow && typeof value === "string" && key !== "date") text = scalar(value);
+    if (isSeq(node) && !node.flow && Array.isArray(value)) {
+      if (value.length) text = value.map((item) => `- ${scalar(item)}`).join(eol + prefix);
+      else if (!prefix) text = "  " + text;
     }
+    if (!previous && source[start - 1] === ":") text = " " + text;
+    if (previous.endsWith("\n")) text += eol;
+    edits.push({ start, end, text });
   }
-  for (const key of Object.keys(own) as Array<keyof Own>)
-    if (!written.has(key)) out.push(...render(key, own[key]));
-  return `---\n${out.join("\n")}\n---\n\n${body}`;
+
+  if (missing.length && map.flow) {
+    // Flow mappings can contain comments and trailing commas. Insert after the opening brace.
+    const start = map.range[0] + 1;
+    const properties = missing.map((key) => `${key}: ${key === "date" ? own.date : inlineValue(own[key])}`);
+    edits.push({ start, end: start, text: properties.join(", ") + (map.items.length ? ", " : "") });
+  } else if (missing.length) {
+    const indent = /^[ \t]*/.exec(source.slice(map.range[0]))?.[0] ?? "";
+    const lineStart = source.lastIndexOf("\n", map.range[0] - 1) + 1;
+    const prefix = source.slice(lineStart, map.range[0]);
+    const padding = /^[ ]*$/.test(prefix) ? prefix : indent;
+    const text = missing.map((key) => newProperty(key, own[key], padding)).join("").replaceAll("\n", eol);
+    edits.push({ start: source.length, end: source.length, text });
+  }
+  let result = source;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
+  }
+  return parseDocument(result).errors.length ? undefined : result;
+}
+
+const begin = "<!-- yogurt:begin";
+const end = "<!-- yogurt:end -->";
+const beginLine = /^<!-- yogurt:begin(?: ([a-f0-9]{64}))? -->\r?$/;
+const endLine = /^<!-- yogurt:end -->\r?$/;
+
+export function isYogurtMarker(line: string): boolean {
+  return beginLine.test(line) || endLine.test(line);
+}
+const canonical = (text: string) => text.replace(/\r\n/g, "\n");
+const digest = (text: string) => createHash("sha256").update(canonical(text)).digest("hex");
+const blockText = (text: string) => (text && !text.endsWith("\n") ? text + "\n" : text);
+function block(body: string, eol: string) {
+  const text = blockText(body).replace(/^<!-- (yogurt:(?:begin|end)\b)/gm, "&lt;!-- $1");
+  return `${begin} ${digest(text)} -->\n${text}${end}`.replaceAll("\n", eol);
+}
+
+function updateBody(before: string, body: string, legacyVariant: string, eol: string) {
+  const starts = [...before.matchAll(new RegExp(beginLine.source, "gm"))];
+  const ends = [...before.matchAll(new RegExp(endLine.source, "gm"))];
+  if (starts.length === 0 && ends.length === 0) {
+    // Only adopt an unmarked body when it matches the current export byte for byte
+    // (apart from line endings), with either value of the transcript setting.
+    const old = canonical(before);
+    if (old !== "\n" + body && old !== "\n" + legacyVariant) return;
+    return eol + block(body, eol) + eol;
+  }
+  const [start] = starts;
+  const [finish] = ends;
+  if (starts.length !== 1 || ends.length !== 1 || start.index >= finish.index) return;
+  const content = before.slice(start.index + start[0].length + 1, finish.index);
+  if (start[1] && digest(content) !== start[1]) return;
+  return before.slice(0, start.index) + block(body, eol) + before.slice(finish.index + end.length);
+}
+
+export function noteContent(
+  existing: string | undefined,
+  own: Own,
+  body: string,
+  legacyVariant = body,
+): { text: string; preserved: boolean } {
+  if (existing === undefined) {
+    const yaml = keys.map((key) => newProperty(key, own[key])).join("");
+    return { text: `---\n${yaml}---\n\n${block(body, "\n")}\n`, preserved: false };
+  }
+
+  const front = frontMatter(existing);
+  if (!front || yogurtIdOf(existing) !== own["yogurt-id"]) return { text: existing, preserved: true };
+  const eol = front.open.endsWith("\r\n") ? "\r\n" : "\n";
+  const yaml = updateProperties(front.yaml, own, eol);
+  if (yaml === undefined) return { text: existing, preserved: true };
+  const text = updateBody(front.body, body, legacyVariant, eol);
+  return { text: front.open + yaml + front.close + (text ?? front.body), preserved: text === undefined };
 }

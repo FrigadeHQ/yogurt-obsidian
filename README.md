@@ -4,8 +4,8 @@
 
 This plugin brings your Yogurt meetings into your Obsidian vault.
 
-- **Import meetings from Yogurt:** one note per meeting, in a folder of your choice (`Yogurt` to start). Run it again any time: new meetings get a note, changed ones are updated, and the rest are left alone.
-- **Insert a Yogurt meeting:** pick one of your recent meetings and put its summary where your cursor is, or a link to its note.
+- **Import meetings:** one note per meeting, in a folder of your choice (`Yogurt` to start). Run it again any time: new meetings get a note, changed ones are updated, and the rest are left alone.
+- **Insert a meeting:** pick one of your recent meetings and put its summary where your cursor is, or a link to its note.
 
 Each note has these properties, which Yogurt keeps up to date:
 
@@ -16,7 +16,13 @@ Each note has these properties, which Yogurt keeps up to date:
 | `attendees` | Who was invited. |
 | `folders` | The Yogurt folders the meeting is in. |
 
-Any other property you add (tags, status, links) stays exactly as you left it. You can rename a note or move it to another folder; the next import still finds it and updates it there. The note's text is rewritten when the meeting changes in Yogurt, so keep your own writing in the properties or in another note that links to it.
+Other properties you add, such as tags, status, and links, stay as you wrote them. You can move or rename a note and the next import still finds it by `yogurt-id`.
+
+The plugin updates only the meeting section between the Yogurt comments. The markers are hidden in Live Preview and Reading view. To see or edit them, switch to Source mode. Put personal writing outside that section. If you also edit inside the meeting section, the plugin preserves your version and reports that the note needs review.
+
+Older notes get those comments automatically when their body matches the current Yogurt export. If an older note differs, the plugin preserves its body. To resume updates, move any text you want to keep outside the meeting section, then put `<!-- yogurt:begin -->` and `<!-- yogurt:end -->` on their own lines around the portion Yogurt can replace. For an edited, previously marked section, replace its opening comment with the same plain opening comment.
+
+An import may report an incomplete history if a full page of meetings shares one start time. Yogurt's current pagination cannot distinguish additional meetings at that timestamp.
 
 ## Setup
 
@@ -33,7 +39,7 @@ Any other property you add (tags, status, links) stays exactly as you left it. Y
 
 ## Already saving a copy of each meeting to your vault?
 
-Yogurt's own "Save a copy of each meeting to a folder" writes the same kind of notes. Use one or the other for the same vault: both would keep rewriting the same notes.
+Yogurt's own "Save a copy of each meeting to a folder" writes the same kind of notes. Use one or the other for the same vault: both would update the same notes.
 
 ## Privacy
 
@@ -43,6 +49,8 @@ The plugin talks only to Yogurt on this computer, through the helper program tha
 
 ```sh
 npm ci
+npm run lint    # Obsidian community plugin rules
+npm run typecheck
 npm run build   # main.js
 npm test        # builds, then runs the tests against a stand-in for Yogurt
 ```

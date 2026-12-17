@@ -52,6 +52,7 @@ const obsidian = {
       this.commands.push(c);
     }
     addSettingTab() {}
+    registerEditorExtension() {}
     async loadData() {
       return null;
     }
@@ -92,7 +93,11 @@ const app = {
     getFolderByPath: () => null,
     createFolder: async () => undefined,
     read: async (f: { path: string }) => files.get(f.path)!,
-    modify: async (f: { path: string }, text: string) => void files.set(f.path, text),
+    process: async (f: { path: string }, update: (text: string) => string) => {
+      const text = update(files.get(f.path)!);
+      files.set(f.path, text);
+      return text;
+    },
     create: async (path: string, text: string) => void files.set(path, text),
   },
   fileManager: { generateMarkdownLink: (f: { path: string }) => `[[${f.path.replace(/\.md$/, "")}]]` },

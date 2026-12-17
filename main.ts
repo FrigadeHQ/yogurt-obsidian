@@ -1,6 +1,7 @@
 import {
   type App,
   type Editor,
+  editorLivePreviewField,
   FuzzySuggestModal,
   type MarkdownFileInfo,
   type MarkdownView,
@@ -11,6 +12,7 @@ import {
   Setting,
 } from "obsidian";
 import type { Meeting } from "./src/notes.ts";
+import { hideYogurtMarkers } from "./src/preview-markers.ts";
 import { importMeetings, type Vault } from "./src/sync.ts";
 import { openYogurt, YogurtError, type Yogurt } from "./src/yogurt.ts";
 
@@ -38,6 +40,7 @@ export default class YogurtPlugin extends Plugin {
       editorCallback: (editor, view) => this.pickMeeting(editor, view),
     });
     this.addSettingTab(new YogurtSettings(this.app, this));
+    this.registerEditorExtension(hideYogurtMarkers(editorLivePreviewField));
     // after the vault's notes and their properties are loaded, so notes already imported are found
     if (this.settings.syncOnStartup) this.app.workspace.onLayoutReady(() => this.import());
   }

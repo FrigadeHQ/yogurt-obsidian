@@ -5,7 +5,7 @@ import esbuild from "esbuild";
 await esbuild.build({
   entryPoints: ["main.ts"],
   bundle: true,
-  external: ["obsidian", "electron", ...builtinModules, ...builtinModules.map((m) => `node:${m}`)],
+  external: ["obsidian", "electron", "@codemirror/state", "@codemirror/view", ...builtinModules, ...builtinModules.map((m) => `node:${m}`)],
   format: "cjs",
   platform: "node",
   target: "es2022",

@@ -13,6 +13,8 @@
     "lint": "eslint --max-warnings 0 main.ts src manifest.json package.json LICENSE"
   },
   "devDependencies": {
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.13",
     "@types/node": "24.19.2",
     "esbuild": "0.28.2",
     "eslint": "9.39.5",

@@ -18,7 +18,7 @@ Each note has these properties, which Yogurt keeps up to date:
 
 Other properties you add, such as tags, status, and links, stay as you wrote them. You can move or rename a note and the next import still finds it by `yogurt-id`.
 
-The plugin updates only the meeting section between the Yogurt comments. Put personal writing outside that section. If you also edit inside the meeting section, the plugin preserves your version and reports that the note needs review.
+The plugin updates only the meeting section between the Yogurt comments. The markers are hidden in Live Preview and Reading view. To see or edit them, switch to Source mode. Put personal writing outside that section. If you also edit inside the meeting section, the plugin preserves your version and reports that the note needs review.
 
 Older notes get those comments automatically when their body matches the current Yogurt export. If an older note differs, the plugin preserves its body. To resume updates, move any text you want to keep outside the meeting section, then put `<!-- yogurt:begin -->` and `<!-- yogurt:end -->` on their own lines around the portion Yogurt can replace. For an edited, previously marked section, replace its opening comment with the same plain opening comment.
 

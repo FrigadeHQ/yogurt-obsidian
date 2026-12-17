@@ -162,6 +162,12 @@ function updateProperties(source: string, own: Own, eol: string): string | undef
 
 const begin = "<!-- yogurt:begin";
 const end = "<!-- yogurt:end -->";
+const beginLine = /^<!-- yogurt:begin(?: ([a-f0-9]{64}))? -->\r?$/;
+const endLine = /^<!-- yogurt:end -->\r?$/;
+
+export function isYogurtMarker(line: string): boolean {
+  return beginLine.test(line) || endLine.test(line);
+}
 const canonical = (text: string) => text.replace(/\r\n/g, "\n");
 const digest = (text: string) => createHash("sha256").update(canonical(text)).digest("hex");
 const blockText = (text: string) => (text && !text.endsWith("\n") ? text + "\n" : text);
@@ -171,8 +177,8 @@ function block(body: string, eol: string) {
 }
 
 function updateBody(before: string, body: string, legacyVariant: string, eol: string) {
-  const starts = [...before.matchAll(/^<!-- yogurt:begin(?: ([a-f0-9]{64}))? -->\r?$/gm)];
-  const ends = [...before.matchAll(/^<!-- yogurt:end -->\r?$/gm)];
+  const starts = [...before.matchAll(new RegExp(beginLine.source, "gm"))];
+  const ends = [...before.matchAll(new RegExp(endLine.source, "gm"))];
   if (starts.length === 0 && ends.length === 0) {
     // Only adopt an unmarked body when it matches the current export byte for byte
     // (apart from line endings), with either value of the transcript setting.

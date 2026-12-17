@@ -52,6 +52,7 @@ const obsidian = {
       this.commands.push(c);
     }
     addSettingTab() {}
+    registerEditorExtension() {}
     async loadData() {
       return null;
     }

@@ -1,3 +1,26 @@
 .markdown-source-view.is-live-preview .cm-line.yogurt-marker-line {
   display: none;
 }
+
+.yogurt-summary-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: var(--size-4-3);
+}
+
+.yogurt-summary-version {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.yogurt-import-preview {
+  max-height: 36vh;
+  overflow: auto;
+  padding-inline-start: var(--size-4-6);
+}
+
+.yogurt-import-preview li {
+  margin-block-end: var(--size-4-2);
+}

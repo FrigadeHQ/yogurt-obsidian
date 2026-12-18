@@ -1,6 +1,6 @@
 // A stand-in for Yogurt's helper: MCP over stdio, one JSON message a line, with made-up meetings from FAKE_MEETINGS.
 // It never contacts Yogurt. FAKE_LOG gets each tool called; FAKE_SCENARIO plays Yogurt closed or with AI apps off.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const scenario = process.env.FAKE_SCENARIO ?? "ok";
@@ -19,6 +19,7 @@ createInterface({ input: process.stdin })
     if (id === undefined) return;
     if (method === "initialize")
       return send(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "yogurt", version: "0" } });
+    if (method === "tools/list") return send(id, { tools: [{ name: "set_summary" }] });
     if (method !== "tools/call") return send(id, {});
     const { name, arguments: a = {} } = params;
     if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, name + "\n");
@@ -39,6 +40,13 @@ createInterface({ input: process.stdin })
         return one ? said(id, exported) : said(id, `No meeting with id "${a.id}".`, true);
       case "get_meeting":
         return one ? said(id, JSON.stringify({ ...brief, myNotes: "", summary })) : said(id, `No meeting with id "${a.id}".`, true);
+      case "get_audio":
+        return said(id, JSON.stringify({ files: one?.audio ?? [] }));
+      case "set_summary":
+        if (!one || typeof a.markdown !== "string") return said(id, "Invalid summary.", true);
+        one.summary = a.markdown;
+        writeFileSync(process.env.FAKE_MEETINGS, JSON.stringify(meetings));
+        return said(id, "Updated summary.");
       default:
         return said(id, `Yogurt has no tool called ${name}.`, true);
     }

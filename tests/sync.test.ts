@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { importMeetings } from "../src/sync.ts";
+import { allMeetings, filterMeetings, importMeetings } from "../src/sync.ts";
 import { connect, problems } from "../src/yogurt.ts";
 import { findHelper } from "../src/find.ts";
 
@@ -85,6 +85,39 @@ async function run(vault: ReturnType<typeof memoryVault>, includeTranscript = fa
     yogurt.close();
   }
 }
+
+test("the approved folder and local date snapshot controls which meetings are imported", async () => {
+  const vault = memoryVault();
+  const yogurt = await yogurtWith();
+  const zone = process.env.TZ;
+  process.env.TZ = "Europe/Berlin";
+  try {
+    const catalog = await allMeetings(yogurt);
+    const selected = catalog.meetings.find(({ id }) => id === "m-budget")!;
+    selected.start = "2026-11-02T23:00:00.000Z";
+    selected.link = "yogurt://meeting/m-budget";
+    const other = catalog.meetings.find(({ id }) => id === "m-sync-16")!;
+    other.start = "2026-11-03T22:59:59.999Z";
+    other.folders = [{ id: "another-folder", name: "Planning" }];
+    const filters = { folder: "id:f-1", from: "2026-11-03", to: "2026-11-03" };
+    const selection = filterMeetings(catalog, filters);
+    assert.deepEqual(selection.meetings.map(({ id }) => id), ["m-budget"]);
+    assert.equal(filterMeetings(catalog, { ...filters, folder: "" }).meetings.length, 2);
+    assert.equal(filterMeetings(catalog, { ...filters, from: "2026-11-04", to: "" }).meetings.length, 0);
+    assert.equal(vault.files.size, 0);
+
+    const options = { folder: "Meetings", includeTranscript: false };
+    await importMeetings(yogurt, vault, options, selection);
+    assert.equal(vault.files.size, 1);
+    const [[path, note]] = [...vault.files];
+    assert.match(note, /\[Open in Yogurt\]\(<yogurt:\/\/meeting\/m-budget>\)/);
+    assert.equal((await importMeetings(yogurt, vault, options, selection)).updated, 0);
+    assert.equal(vault.files.get(path), note);
+  } finally {
+    process.env.TZ = zone;
+    yogurt.close();
+  }
+});
 
 test("the first import makes a note per meeting, with Yogurt's properties and no transcript", async () => {
   const vault = memoryVault();
